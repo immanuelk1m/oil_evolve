@@ -1,0 +1,866 @@
+#!/usr/bin/env python3
+"""HARF (v367h5clean lineage — Pure Zero-Shot Chronos-2 + Causal Joint Retrieval).
+
+- Model: amazon/chronos-2 (zero-shot, 0.5 quantile, multivariate_group, cross_learning=True)
+- Retrieval: joint_four_target, shape-sorted pool with regime re-ranking (K=3, L=16, H=4),
+  re-ranking penalties disabled on causal Idx_OVX surges
+- Context order: on fully calm origins the best-ranked analog sits next to the query history
+- Features: 14 base variables + dubai_oman_surge_reversal coherence/reversal features
+- Covariates: causal expanding MI top-24 + future_step_terminal step indicators
+  + Dubai crack spreads (Chronos input only; held at the origin value over the horizon)
+- Evaluation: 168 rolling origins (2023-01-02 .. 2026-03-16) x 4 crudes x H=4 = 2,688 rows
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import torch
+from chronos import Chronos2Pipeline
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+EPS = 1e-8
+START_DATE = "2011-01-01"
+EVAL_ORIGIN_START = "2023-01-01"
+HISTORY_LENGTH = 16
+HORIZON = 4
+FIXED_K = 3
+CANDIDATE_POOL_SIZE = 32
+VOL_REGIME_PENALTY = 0.12
+LEVEL_REGIME_PENALTY = 0.04
+OVERLAP_PENALTY = 0.05
+RETRIEVAL_STRESS_LOW = 0.65
+RETRIEVAL_STRESS_HIGH = 0.78
+OVX_COL = "Idx_OVX"
+OVX_SURGE_LOW = 0.80  # expanding percentile of 4w OVX change: penalties start fading
+OVX_SURGE_HIGH = 0.90  # penalties fully off
+POINT_DECAY = 0.96
+N_MI_BINS = 8
+ROLLING_Z_WINDOW = 26
+SLOPE_WINDOW = 4
+VOL_WINDOW = 8
+MAX_CHRONOS_COVARIATES = 24
+ANALOG_WEIGHT_TAU = 0.15
+FUTURE_DELTA_SCALE = 0.70
+FUTURE_DELTA_CLIP = 6.0
+STRESS_GATE_LOW = 0.82
+STRESS_GATE_HIGH = 0.94
+AMP_RATIO_MIN = 0.25
+AMP_RATIO_MAX = (
+    1.00  # never extrapolate analog deltas beyond their observed amplitude (was 1.50)
+)
+SNR_PRIOR_VAR = 0.25
+CHRONOS_MODEL_ID = "amazon/chronos-2"
+CHRONOS_QUANTILE = 0.5
+
+# Hard non-regression limits from the task: (Full RMSE, Volatile MAE, Volatile RMSE)
+GUARDRAILS = (7.418362, 18.697266, 28.360822)
+
+OIL_TARGETS = [
+    "Com_DubaiOil",
+    "Com_OmanOil",
+    "Com_BrentCrudeOil",
+    "Com_CrudeOil",
+]
+
+# Refined products whose spread to Dubai is fed to Chronos-2 (not used by retrieval)
+CRACK_PRODUCTS = [
+    "Com_Petronet_Diesel_0_05pct",
+    "Com_Petronet_Gasoline_95RON",
+    "Com_Petronet_HSFO_380cst_3_5pct",
+]
+
+BASE_VARIABLES = [
+    "USEPUINDXD",
+    "Idx_SnPVIX",
+    "Com_DubaiOil",
+    "Com_OmanOil",
+    "Com_BrentCrudeOil",
+    "Com_CrudeOil",
+    "Com_Petronet_Kerosene",
+    "Com_Petronet_HSFO_180cst_3_5pct",
+    "Com_Petronet_Naphtha",
+    "Com_Petronet_Gasoline_92RON",
+    "GPRD_THREAT",
+    "GPRD",
+    "GPRD_ACT",
+    "N10D",
+]
+
+
+@dataclass
+class KBWindow:
+    start_idx: int
+    origin_idx: int
+    end_idx: int
+    mp_distance: float = float("inf")
+    shape_score: float = float("-inf")
+    final_rank: int = 0
+
+
+def resolve_input_dir() -> Path:
+    if Path("input/df.csv").exists():
+        return Path("input")
+    return Path(__file__).resolve().parent / "data"
+
+
+# ---------------------------------------------------------------------------
+# 1. Causal Data Loading & Feature Engineering
+# ---------------------------------------------------------------------------
+def causal_fill_numeric(df: pd.DataFrame, cols: list[str]) -> pd.DataFrame:
+    out = df.copy()
+    for c in cols:
+        s = pd.to_numeric(out[c], errors="coerce").ffill().fillna(0.0)
+        out[c] = s.astype(float)
+    return out
+
+
+def safe_log_return(s: pd.Series) -> pd.Series:
+    """Strictly row-wise causal return (never inspects future rows)."""
+    s = pd.to_numeric(s, errors="coerce").astype(float)
+    prev = s.shift(1)
+    both_pos = (s > 0.0) & (prev > 0.0)
+    log_ret = np.log(s.clip(lower=EPS) / prev.clip(lower=EPS))
+    rel_diff = (s - prev) / (prev.abs() + EPS)
+    return pd.Series(np.where(both_pos, log_ret, rel_diff), index=s.index, dtype=float)
+
+
+def rolling_robust_z(s: pd.Series, window: int) -> pd.Series:
+    s = pd.to_numeric(s, errors="coerce").astype(float)
+    min_p = max(3, window // 3)
+    med = s.rolling(window, min_periods=min_p).median()
+    mad = (s - med).abs().rolling(window, min_periods=min_p).median()
+    return (s - med) / (1.4826 * mad + EPS)
+
+
+def rolling_drawdown(log_price: pd.Series, window: int) -> pd.Series:
+    peak = log_price.rolling(window, min_periods=max(3, window // 2)).max()
+    return log_price - peak
+
+
+def build_features(
+    df: pd.DataFrame, variables: list[str]
+) -> tuple[pd.DataFrame, list[str]]:
+    feature_data: dict[str, pd.Series] = {"dt": df["dt"]}
+
+    def add_block(v: str, x: pd.Series, log_return: bool = True) -> None:
+        ret = (
+            safe_log_return(x)
+            if log_return
+            else pd.to_numeric(x, errors="coerce").astype(float).diff()
+        )
+        feature_data[f"ret__{v}"] = ret
+        feature_data[f"z__{v}"] = rolling_robust_z(x, ROLLING_Z_WINDOW)
+        feature_data[f"slope__{v}"] = (x - x.shift(SLOPE_WINDOW)) / float(SLOPE_WINDOW)
+        feature_data[f"vol__{v}"] = ret.rolling(
+            VOL_WINDOW, min_periods=max(3, VOL_WINDOW // 2)
+        ).std()
+
+    for v in variables:
+        add_block(
+            v, pd.to_numeric(df[v], errors="coerce").astype(float), log_return=True
+        )
+
+    # Cross-target coherence, spreads, reversal & Dubai/Oman surge reversal features (strictly causal)
+    oil_logs = pd.DataFrame(
+        {
+            t: np.log(
+                pd.to_numeric(df[t], errors="coerce").astype(float).clip(lower=EPS)
+            )
+            for t in OIL_TARGETS
+        }
+    )
+    complex_log = oil_logs.mean(axis=1)
+    complex_ret = complex_log.diff().fillna(0.0)
+    add_block("OilComplex_LogMean", np.exp(complex_log), log_return=True)
+    add_block("OilComplex_ReturnLevel", complex_ret, log_return=False)
+
+    for t in OIL_TARGETS:
+        add_block(f"OilRelLog__{t}", oil_logs[t] - complex_log, log_return=False)
+        add_block(
+            f"OilRelRet__{t}",
+            oil_logs[t].diff().fillna(0.0) - complex_ret,
+            log_return=False,
+        )
+
+    for i, left in enumerate(OIL_TARGETS):
+        for right in OIL_TARGETS[i + 1 :]:
+            add_block(
+                f"OilSpreadLog__{left}__{right}",
+                oil_logs[left] - oil_logs[right],
+                log_return=False,
+            )
+
+    reversal_sources = {
+        **{t: oil_logs[t] for t in OIL_TARGETS},
+        "OilComplex": complex_log,
+    }
+    for name, lp in reversal_sources.items():
+        r4 = lp - lp.shift(4)
+        r8 = lp - lp.shift(8)
+        feature_data[f"ret4__Reversal__{name}"] = r4
+        feature_data[f"ret8__Reversal__{name}"] = r8
+        feature_data[f"accel4_8__Reversal__{name}"] = r4 - r8
+        feature_data[f"drawdown8__Reversal__{name}"] = rolling_drawdown(lp, 8)
+        feature_data[f"drawdown16__Reversal__{name}"] = rolling_drawdown(lp, 16)
+
+    ref_logs = {
+        "Brent": oil_logs["Com_BrentCrudeOil"],
+        "Crude": oil_logs["Com_CrudeOil"],
+        "OilComplex": complex_log,
+    }
+    for t in ("Com_DubaiOil", "Com_OmanOil"):
+        for ref_name, ref_log in ref_logs.items():
+            rel = oil_logs[t] - ref_log
+            rr4 = rel - rel.shift(4)
+            rr8 = rel - rel.shift(8)
+            feature_data[f"relret4__DubaiOmanSurge__{t}__{ref_name}"] = rr4
+            feature_data[f"relret8__DubaiOmanSurge__{t}__{ref_name}"] = rr8
+            feature_data[f"relaccel4_8__DubaiOmanSurge__{t}__{ref_name}"] = rr4 - rr8
+            feature_data[f"reldrawdown8__DubaiOmanSurge__{t}__{ref_name}"] = (
+                rolling_drawdown(rel, 8)
+            )
+            feature_data[f"reldrawdown16__DubaiOmanSurge__{t}__{ref_name}"] = (
+                rolling_drawdown(rel, 16)
+            )
+
+    feat = pd.DataFrame(feature_data)
+    feature_cols = [c for c in feat.columns if c != "dt"]
+    feat[feature_cols] = (
+        feat[feature_cols]
+        .replace([np.inf, -np.inf], np.nan)
+        .ffill()
+        .fillna(0.0)
+        .astype(float)
+    )
+    return feat, feature_cols
+
+
+def build_crack_covariates(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
+    """Log product/Dubai spread and its 4-week change (row t uses rows <= t only)."""
+    dubai = df["Com_DubaiOil"].where(df["Com_DubaiOil"] > 0.0)
+    data: dict[str, pd.Series] = {}
+    for p in CRACK_PRODUCTS:
+        # Non-positive prices (including leading fills of 0) are treated as missing
+        crack = np.log(df[p].where(df[p] > 0.0) / dubai).ffill()
+        data[f"crack__{p}"] = crack
+        data[f"crackchg4__{p}"] = crack - crack.shift(SLOPE_WINDOW)
+    out = pd.DataFrame(data).fillna(0.0)
+    return out.to_numpy(dtype=float), list(out.columns)
+
+
+def var_from_feature(col: str) -> str:
+    return col.split("__", 1)[1] if "__" in col else col
+
+
+def is_target_feature(col: str, target: str) -> bool:
+    return var_from_feature(col) == target
+
+
+def allowed_future_feature(col: str) -> bool:
+    return var_from_feature(col) not in OIL_TARGETS
+
+
+# ---------------------------------------------------------------------------
+# 2. Causal MI Weighting, Scaling & Joint Four-Target Shape Retrieval
+# ---------------------------------------------------------------------------
+def quantile_bins(x: np.ndarray, n_bins: int) -> np.ndarray:
+    edges = np.unique(np.nanquantile(x, np.linspace(0, 1, n_bins + 1)[1:-1]))
+    if edges.size == 0:
+        return np.zeros(len(x), dtype=int)
+    return np.digitize(x, edges, right=False).astype(int)
+
+
+def discrete_mi(x: np.ndarray, y: np.ndarray, n_bins: int = N_MI_BINS) -> float:
+    mask = np.isfinite(x) & np.isfinite(y)
+    x, y = x[mask], y[mask]
+    if len(x) < max(20, n_bins * 3):
+        return 0.0
+    xb = quantile_bins(x, n_bins)
+    yb = quantile_bins(y, n_bins)
+    n = float(len(xb))
+    max_x = int(xb.max()) + 1
+    max_y = int(yb.max()) + 1
+    joint = (
+        np.bincount(xb * max_y + yb, minlength=max_x * max_y)
+        .reshape(max_x, max_y)
+        .astype(float)
+        / n
+    )
+    px = joint.sum(axis=1, keepdims=True)
+    py = joint.sum(axis=0, keepdims=True)
+    nz = joint > 0
+    mi = float(np.sum(joint[nz] * np.log(joint[nz] / (px * py + EPS)[nz] + EPS)))
+    return max(mi, 0.0)
+
+
+def compute_mi_weights(
+    df: pd.DataFrame,
+    feat_vals: np.ndarray,
+    feature_cols: list[str],
+    target: str,
+    origin_idx: int,
+) -> dict[str, float]:
+    max_i = origin_idx - HORIZON
+    if max_i <= 30:
+        return {c: 1.0 if is_target_feature(c, target) else 0.1 for c in feature_cols}
+
+    prices = df[target].to_numpy(dtype=float)
+    y = np.log(
+        np.clip(prices[HORIZON : max_i + HORIZON + 1], EPS, None)
+        / np.clip(prices[: max_i + 1], EPS, None)
+    )
+    weights: dict[str, float] = {}
+    for j, c in enumerate(feature_cols):
+        if is_target_feature(c, target):
+            weights[c] = 1.0
+        else:
+            weights[c] = discrete_mi(feat_vals[: max_i + 1, j], y)
+
+    max_score = max(
+        (v for c, v in weights.items() if not is_target_feature(c, target)), default=0.0
+    )
+    for c in feature_cols:
+        if not is_target_feature(c, target):
+            weights[c] = (
+                0.1 if max_score <= EPS else float(weights[c] / (max_score + EPS))
+            )
+    return weights
+
+
+def make_causal_scaler(
+    feat_vals: np.ndarray, origin_idx: int
+) -> tuple[np.ndarray, np.ndarray]:
+    hist = feat_vals[: origin_idx + 1]
+    med = np.nanmedian(hist, axis=0)
+    med = np.where(np.isfinite(med), med, 0.0)
+    q75 = np.nanpercentile(hist, 75, axis=0)
+    q25 = np.nanpercentile(hist, 25, axis=0)
+    iqr = q75 - q25
+    std = np.nanstd(hist, axis=0, ddof=1)
+    scale = np.where(
+        (np.isfinite(iqr)) & (iqr > 0.0),
+        iqr,
+        np.where((np.isfinite(std)) & (std > 0.0), std, 1.0),
+    )
+    return med, scale
+
+
+def make_point_weights(feature_cols: list[str]) -> np.ndarray:
+    total_len = HISTORY_LENGTH + HORIZON
+    w = np.zeros((total_len, len(feature_cols)), dtype=float)
+    for t in range(HISTORY_LENGTH):
+        w[t, :] = POINT_DECAY ** (HISTORY_LENGTH - 1 - t)
+    allowed_mask = np.array(
+        [1.0 if allowed_future_feature(c) else 0.0 for c in feature_cols], dtype=float
+    )
+    w[HISTORY_LENGTH:, :] = allowed_mask[None, :]
+    return w
+
+
+def compute_causal_stress_score(
+    feat_vals: np.ndarray,
+    col_to_idx: dict[str, int],
+    origin_idx: int,
+    med: np.ndarray,
+    scale: np.ndarray,
+    cov_idxs: list[int],
+) -> float:
+    """Oil-stress score in [0, 1]: expanding percentile ranks at origin_idx (history <= origin_idx only)."""
+    if origin_idx < 10:
+        return 0.0
+
+    def pct_rank(x: np.ndarray) -> float:
+        return float(np.mean(x <= x[-1]))
+
+    hist = feat_vals[: origin_idx + 1]
+    hist_z = np.clip(
+        (hist[:, cov_idxs] - med[cov_idxs]) / (scale[cov_idxs] + EPS),
+        -FUTURE_DELTA_CLIP,
+        FUTURE_DELTA_CLIP,
+    )
+    p_cov = pct_rank(np.sqrt(np.mean(hist_z**2, axis=1)))
+    vol_j = col_to_idx.get("vol__OilComplex_LogMean")
+    r4_j = col_to_idx.get("ret4__Reversal__OilComplex")
+    p_vol = p_cov if vol_j is None else pct_rank(hist[:, vol_j])
+    p_r4 = p_cov if r4_j is None else pct_rank(np.abs(hist[:, r4_j]))
+    return 0.40 * p_vol + 0.30 * p_r4 + 0.30 * p_cov
+
+
+def fade_out(p: float, low: float, high: float) -> float:
+    """1.0 at or below `low`, 0.0 at or above `high`, linear in between."""
+    return 1.0 - float(np.clip((p - low) / (high - low), 0.0, 1.0))
+
+
+def ovx_surge_rank(ovx: np.ndarray) -> float:
+    """Percentile of the latest 4-week OVX change within its own history (pass data <= origin only)."""
+    chg = ovx[SLOPE_WINDOW:] - ovx[:-SLOPE_WINDOW]
+    return float(np.mean(chg <= chg[-1]))
+
+
+def retrieve_joint_contexts(
+    df: pd.DataFrame,
+    feat_vals: np.ndarray,
+    feature_cols: list[str],
+    point_w: np.ndarray,
+    origin_idx: int,
+) -> tuple[list[KBWindow], dict[str, dict[str, float]], np.ndarray, np.ndarray]:
+    med, scale = make_causal_scaler(feat_vals, origin_idx)
+    scaled_all = (feat_vals[: origin_idx + 1] - med[None, :]) / (scale[None, :] + EPS)
+
+    # Build per-target unified weights and query matrices
+    allowed_mask = np.array(
+        [allowed_future_feature(c) for c in feature_cols], dtype=bool
+    )
+    hist_start = origin_idx - HISTORY_LENGTH + 1
+    q_base = np.zeros((HISTORY_LENGTH + HORIZON, len(feature_cols)), dtype=float)
+    q_base[:HISTORY_LENGTH, :] = scaled_all[hist_start : origin_idx + 1]
+    q_base[HISTORY_LENGTH:, allowed_mask] = scaled_all[origin_idx, allowed_mask]
+
+    mi_by_target: dict[str, dict[str, float]] = {}
+    sqrt_w_list: list[np.ndarray] = []
+    q_weighted_list: list[np.ndarray] = []
+    q_norms: list[float] = []
+
+    for target in OIL_TARGETS:
+        mi_w = compute_mi_weights(df, feat_vals, feature_cols, target, origin_idx)
+        mi_by_target[target] = mi_w
+        vec_w = np.array([mi_w[c] for c in feature_cols], dtype=float)
+        unified_w = np.maximum(point_w * vec_w[None, :], 0.0)
+        sw = np.sqrt(unified_w)
+        qw = (q_base * sw).ravel()
+        sqrt_w_list.append(sw)
+        q_weighted_list.append(qw)
+        q_norms.append(float(np.linalg.norm(qw)))
+
+    # Strictly causal non-overlapping candidate windows: o + H < origin_idx - L + 1
+    min_cand = HISTORY_LENGTH - 1
+    max_cand = hist_start - HORIZON - 1
+    if max_cand < min_cand:
+        raise RuntimeError(f"No causal KB windows for origin_idx={origin_idx}")
+
+    cand_origins = list(range(min_cand, max_cand + 1))
+    win_len = HISTORY_LENGTH + HORIZON
+
+    # Vectorized candidate tensor: (M, L+H, F)
+    cand_tensor = np.stack(
+        [scaled_all[oi - HISTORY_LENGTH + 1 : oi + HORIZON + 1] for oi in cand_origins],
+        axis=0,
+    )
+    m = len(cand_origins)
+    mean_dist = np.zeros(m, dtype=float)
+    mean_shape = np.zeros(m, dtype=float)
+
+    for sw, qw, qn in zip(sqrt_w_list, q_weighted_list, q_norms):
+        cw = (cand_tensor * sw[None, :, :]).reshape(m, -1)
+        diff = cw - qw[None, :]
+        dists = np.sqrt(np.sum(diff * diff, axis=1) + EPS)
+        c_norms = np.linalg.norm(cw, axis=1)
+        sims = (cw @ qw) / (qn * c_norms + EPS)
+        mean_dist += dists
+        mean_shape += sims
+
+    mean_dist /= len(OIL_TARGETS)
+    mean_shape /= len(OIL_TARGETS)
+
+    # Re-rank the cosine shape pool by regime match and episode diversity (data <= origin_idx only).
+    # All penalties fade to zero under stress, so scarce shock analogs are not evicted.
+    col_to_idx = {c: j for j, c in enumerate(feature_cols)}
+    cov_idxs = [
+        col_to_idx[c] for c in choose_group_covariates(feature_cols, mi_by_target)
+    ]
+    p_stress = compute_causal_stress_score(
+        feat_vals, col_to_idx, origin_idx, med, scale, cov_idxs
+    )
+    # An implied-volatility surge can lead realised stress, so it also switches the penalties off
+    p_ovx = ovx_surge_rank(df[OVX_COL].to_numpy(dtype=float)[: origin_idx + 1])
+    calm_gate = fade_out(
+        p_stress, RETRIEVAL_STRESS_LOW, RETRIEVAL_STRESS_HIGH
+    ) * fade_out(p_ovx, OVX_SURGE_LOW, OVX_SURGE_HIGH)
+    vol_name = "vol__OilComplex_LogMean"
+    vol_vals = (
+        feat_vals[: origin_idx + 1, feature_cols.index(vol_name)]
+        if vol_name in feature_cols
+        else np.zeros(origin_idx + 1)
+    )
+    price_vals = (
+        df[OIL_TARGETS].iloc[: origin_idx + 1].mean(axis=1).to_numpy(dtype=float)
+    )
+
+    pool_idxs = np.argsort(-mean_shape, kind="mergesort")[:CANDIDATE_POOL_SIZE]
+    pool_origins = np.asarray(cand_origins)[pool_idxs]
+    vol_gap = np.minimum(
+        np.abs(np.log((vol_vals[pool_origins] + EPS) / (vol_vals[origin_idx] + EPS))),
+        2.0,
+    )
+    level_gap = np.minimum(
+        np.abs(
+            np.log((price_vals[pool_origins] + EPS) / (price_vals[origin_idx] + EPS))
+        ),
+        1.5,
+    )
+    base_score = mean_shape[pool_idxs] - calm_gate * (
+        VOL_REGIME_PENALTY * vol_gap + LEVEL_REGIME_PENALTY * level_gap
+    )
+
+    # Greedy soft-MMR: overlapping windows are penalized, never banned
+    selected: list[KBWindow] = []
+    max_overlap = np.zeros(len(pool_idxs))
+    available = np.ones(len(pool_idxs), dtype=bool)
+    for rank in range(1, min(FIXED_K, len(pool_idxs)) + 1):
+        best = int(
+            np.argmax(
+                np.where(
+                    available,
+                    base_score - calm_gate * OVERLAP_PENALTY * max_overlap,
+                    -np.inf,
+                )
+            )
+        )
+        available[best] = False
+        idx = int(pool_idxs[best])
+        oi = int(pool_origins[best])
+        max_overlap = np.maximum(
+            max_overlap,
+            np.maximum(0.0, 1.0 - np.abs(pool_origins - oi) / float(win_len)),
+        )
+        selected.append(
+            KBWindow(
+                start_idx=oi - HISTORY_LENGTH + 1,
+                origin_idx=oi,
+                end_idx=oi + HORIZON,
+                mp_distance=float(mean_dist[idx]),
+                shape_score=float(mean_shape[idx]),
+                final_rank=rank,
+            )
+        )
+    # At calm_gate == 0 the selection must be exactly the pure cosine top-K, in mergesort order
+    assert (
+        calm_gate > 0.0
+        or [w.origin_idx for w in selected] == pool_origins[: len(selected)].tolist()
+    )
+    # Fully calm only: context reads worst -> best, so the rank-1 analog adjoins the query history.
+    # Stressed and partially calm origins keep the parent order.
+    if calm_gate == 1.0:
+        selected.reverse()
+    return selected, mi_by_target, med, scale
+
+
+# ---------------------------------------------------------------------------
+# 3. Chronos-2 Zero-Shot Multivariate Group Inference
+# ---------------------------------------------------------------------------
+def choose_group_covariates(
+    feature_cols: list[str],
+    mi_by_target: dict[str, dict[str, float]],
+) -> list[str]:
+    covs = [c for c in feature_cols if allowed_future_feature(c)]
+    group_mi = {
+        c: float(np.mean([mi_by_target[t].get(c, 0.0) for t in OIL_TARGETS]))
+        for c in covs
+    }
+    return sorted(covs, key=lambda c: group_mi[c], reverse=True)[
+        :MAX_CHRONOS_COVARIATES
+    ]
+
+
+def step_signal_values(h: int) -> dict[str, float]:
+    return {
+        "future_step_frac": float(h) / float(HORIZON),
+        "terminal_step": 1.0 if int(h) == HORIZON else 0.0,
+    }
+
+
+def make_chronos_frames(
+    df: pd.DataFrame,
+    feat_vals: np.ndarray,
+    col_to_idx: dict[str, int],
+    origin_idx: int,
+    selected_contexts: list[KBWindow],
+    cov_cols: list[str],
+    med: np.ndarray,
+    scale: np.ndarray,
+    crack_vals: np.ndarray,
+    crack_cols: list[str],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    cov_idxs = [col_to_idx[c] for c in cov_cols]
+    med_c = med[cov_idxs]
+    scale_c = scale[cov_idxs]
+    # Truncated at origin_idx, so no later row is reachable
+    crack_med, crack_scale = make_causal_scaler(crack_vals, origin_idx)
+    crack_z = np.clip(
+        (crack_vals[: origin_idx + 1] - crack_med) / (crack_scale + EPS),
+        -FUTURE_DELTA_CLIP,
+        FUTURE_DELTA_CLIP,
+    )
+    syn_start = pd.Timestamp("2000-01-03")
+    rows: list[dict[str, Any]] = []
+    t_counter = 0
+
+    def add_row(idx: int, h: int) -> None:
+        nonlocal t_counter
+        scaled = (feat_vals[idx, cov_idxs] - med_c) / (scale_c + EPS)
+        row: dict[str, Any] = {
+            "id": "oil_group",
+            "timestamp": syn_start + pd.Timedelta(weeks=t_counter),
+        }
+        for t in OIL_TARGETS:
+            row[t] = float(max(float(df.loc[idx, t]), EPS))
+        for j, c in enumerate(cov_cols):
+            row[c] = float(scaled[j])
+        row.update(zip(crack_cols, crack_z[idx]))
+        row.update(step_signal_values(h))
+        rows.append(row)
+        t_counter += 1
+
+    for win in selected_contexts:
+        for idx in range(win.start_idx, win.origin_idx + 1):
+            add_row(idx, h=0)
+        for h in range(1, HORIZON + 1):
+            add_row(win.origin_idx + h, h=h)
+
+    for idx in range(origin_idx - HISTORY_LENGTH + 1, origin_idx + 1):
+        add_row(idx, h=0)
+
+    origin_scaled = (feat_vals[origin_idx, cov_idxs] - med_c) / (scale_c + EPS)
+
+    # Tail gate for future-covariate projection (same causal stress axis as retrieval)
+    vol_j = col_to_idx.get("vol__OilComplex_LogMean")
+    p_stress = compute_causal_stress_score(
+        feat_vals, col_to_idx, origin_idx, med, scale, cov_idxs
+    )
+    stress_gate = float(
+        np.clip(
+            (p_stress - STRESS_GATE_LOW) / (STRESS_GATE_HIGH - STRESS_GATE_LOW),
+            0.0,
+            1.0,
+        )
+    )
+
+    # Future covariates: similarity-weighted post-origin changes of the retrieved analogs
+    assert all(
+        win.end_idx < origin_idx - HISTORY_LENGTH + 1 for win in selected_contexts
+    ), "analog leakage"
+    scores = np.array([win.shape_score for win in selected_contexts], dtype=float)
+    if np.isfinite(scores).all():
+        analog_w = np.exp((scores - scores.max()) / ANALOG_WEIGHT_TAU)
+        analog_w /= analog_w.sum()
+    else:
+        analog_w = np.full(len(scores), 1.0 / len(scores))
+    deltas = np.stack(
+        [  # (K, H, C)
+            feat_vals[win.origin_idx + 1 : win.origin_idx + HORIZON + 1][:, cov_idxs]
+            - feat_vals[win.origin_idx, cov_idxs]
+            for win in selected_contexts
+        ]
+    )
+    # Match each analog's amplitude to the query's volatility (cosine retrieval is scale-invariant)
+    amp_ratio = np.ones(len(selected_contexts))
+    if vol_j is not None:
+        vol_k = feat_vals[[win.origin_idx for win in selected_contexts], vol_j]
+        amp_ratio = np.clip(
+            feat_vals[origin_idx, vol_j] / (vol_k + EPS), AMP_RATIO_MIN, AMP_RATIO_MAX
+        )
+    deltas = np.clip(
+        deltas / (scale_c + EPS) * amp_ratio[:, None, None],
+        -FUTURE_DELTA_CLIP,
+        FUTURE_DELTA_CLIP,
+    )
+    # Consensus SNR shrinkage: damp (horizon, covariate) cells where the analogs disagree
+    mu = np.tensordot(analog_w, deltas, axes=1)  # (H, C)
+    var = np.tensordot(analog_w, (deltas - mu) ** 2, axes=1)  # (H, C)
+    agg_delta = np.nan_to_num((mu**2 / (mu**2 + var + SNR_PRIOR_VAR)) * mu)
+    future_cov = origin_scaled[None, :] + (FUTURE_DELTA_SCALE * stress_gate) * agg_delta
+
+    future_rows: list[dict[str, Any]] = []
+    for h in range(1, HORIZON + 1):
+        row = {
+            "id": "oil_group",
+            "timestamp": syn_start + pd.Timedelta(weeks=t_counter + h - 1),
+        }
+        for j, c in enumerate(cov_cols):
+            row[c] = float(future_cov[h - 1, j])
+        row.update(zip(crack_cols, crack_z[origin_idx]))
+        row.update(step_signal_values(h))
+        future_rows.append(row)
+
+    return pd.DataFrame(rows), pd.DataFrame(future_rows)
+
+
+def extract_multitarget_preds(pred_df: pd.DataFrame) -> dict[str, np.ndarray]:
+    col = next(
+        (c for c in ("0.5", 0.5, "predictions") if c in pred_df.columns),
+        None,
+    )
+    if col is None:
+        raise ValueError(
+            f"Could not find median quantile column in {pred_df.columns.tolist()}"
+        )
+    out: dict[str, np.ndarray] = {}
+    for target in OIL_TARGETS:
+        part = pred_df[pred_df["target_name"].eq(target)].sort_values("timestamp")
+        arr = pd.to_numeric(part[col], errors="coerce").dropna().to_numpy(dtype=float)
+        if len(arr) < HORIZON:
+            raise RuntimeError(f"Too few Chronos predictions for {target}: {len(arr)}")
+        out[target] = arr[:HORIZON]
+    return out
+
+
+def load_chronos_pipeline() -> Chronos2Pipeline:
+    # CPU float32 matches original paper benchmark and avoids MPS numerical drift
+    return Chronos2Pipeline.from_pretrained(
+        CHRONOS_MODEL_ID, device_map="cpu", torch_dtype=torch.float32
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Main Rolling-Origin Evaluation & Submission Export
+# ---------------------------------------------------------------------------
+def compute_volatile_metrics(
+    df: pd.DataFrame, sub_df: pd.DataFrame
+) -> tuple[float, float]:
+    """Post-prediction (MAE, RMSE) on the volatile subset; computed after all predictions are made."""
+    dt_str = pd.to_datetime(df["dt"]).dt.strftime("%Y-%m-%d").tolist()
+    pre = {t: [] for t in OIL_TARGETS}
+    eval_r = []
+    for i in range(0, len(df) - HORIZON):
+        dt = dt_str[i]
+        for t in OIL_TARGETS:
+            r = abs(
+                math.log(max(float(df.loc[i + HORIZON, t]), EPS))
+                - math.log(max(float(df.loc[i, t]), EPS))
+            )
+            if dt < EVAL_ORIGIN_START:
+                pre[t].append(r)
+            else:
+                eval_r.append((dt, t, r))
+    thresh = {t: float(np.quantile(pre[t], 0.90)) for t in OIL_TARGETS}
+    vol_pairs = {(dt, t) for dt, t, r in eval_r if r > thresh[t]}
+    mask = sub_df.apply(lambda r: (r["origin_date"], r["target"]) in vol_pairs, axis=1)
+    err = sub_df.loc[mask, "pred_price"] - sub_df.loc[mask, "actual_price"]
+    return float(err.abs().mean()), float(math.sqrt(float((err**2).mean())))
+
+
+def main() -> None:
+    t0 = time.time()
+    input_dir = resolve_input_dir()
+
+    raw = pd.read_csv(input_dir / "df.csv")
+    raw["dt"] = pd.to_datetime(raw["dt"])
+    raw = raw.sort_values("dt").reset_index(drop=True)
+    raw = raw[raw["dt"] >= pd.Timestamp(START_DATE)].reset_index(drop=True)
+    # OVX is filled for the retrieval gate, crack products for Chronos covariates;
+    # neither is added to the retrieval feature set
+    df = causal_fill_numeric(raw, BASE_VARIABLES + [OVX_COL] + CRACK_PRODUCTS)
+
+    folds = pd.read_csv(input_dir / "fold_table.csv")
+    feat_df, feature_cols = build_features(df, BASE_VARIABLES)
+    feat_vals = feat_df[feature_cols].to_numpy(dtype=float)
+    col_to_idx = {c: j for j, c in enumerate(feature_cols)}
+    point_w = make_point_weights(feature_cols)
+    crack_vals, crack_cols = build_crack_covariates(df)
+    # Causality check: truncating the future must not change past rows
+    assert np.array_equal(
+        build_crack_covariates(df.iloc[:700])[0], crack_vals[:700]
+    ), "crack covariate leakage"
+
+    pipe = load_chronos_pipeline()
+
+    records: list[dict[str, Any]] = []
+    n_folds = len(folds)
+    n_reordered = 0
+    for idx_f, frow in folds.iterrows():
+        origin_idx = int(frow["origin_idx"])
+        origin_date = str(pd.Timestamp(frow["origin_dt"]).date())
+
+        selected_contexts, mi_by_target, med, scale = retrieve_joint_contexts(
+            df, feat_vals, feature_cols, point_w, origin_idx
+        )
+        n_reordered += selected_contexts[-1].final_rank == 1
+        cov_cols = choose_group_covariates(feature_cols, mi_by_target)
+        context_df, future_df = make_chronos_frames(
+            df,
+            feat_vals,
+            col_to_idx,
+            origin_idx,
+            selected_contexts,
+            cov_cols,
+            med,
+            scale,
+            crack_vals,
+            crack_cols,
+        )
+
+        pred_df = pipe.predict_df(
+            context_df,
+            future_df=future_df,
+            prediction_length=HORIZON,
+            quantile_levels=[CHRONOS_QUANTILE],
+            id_column="id",
+            timestamp_column="timestamp",
+            target=OIL_TARGETS,
+            cross_learning=True,
+            batch_size=100,
+        )
+        preds = extract_multitarget_preds(pred_df)
+
+        for target in OIL_TARGETS:
+            for h in range(1, HORIZON + 1):
+                pred_price = float(preds[target][h - 1])
+                actual_price = float(df.loc[origin_idx + h, target])
+                records.append(
+                    {
+                        "origin_date": origin_date,
+                        "target": target,
+                        "horizon": h,
+                        "pred_price": pred_price,
+                        "actual_price": actual_price,
+                    }
+                )
+
+        if (idx_f + 1) % 28 == 0 or (idx_f + 1) == n_folds:
+            elapsed = time.time() - t0
+            print(f"[HARF] Completed {idx_f + 1}/{n_folds} origins ({elapsed:.1f}s)")
+
+    out_df = pd.DataFrame(records)
+    assert len(out_df) == 2688, f"expected 2688 rows, got {len(out_df)}"
+    assert (
+        np.isfinite(out_df["pred_price"]).all() and (out_df["pred_price"] > 0).all()
+    ), "bad predictions"
+    sub_path = Path("submission/submission.csv")
+    sub_path.parent.mkdir(parents=True, exist_ok=True)
+    out_df[["origin_date", "target", "horizon", "pred_price"]].to_csv(
+        sub_path, index=False
+    )
+
+    abs_err = (out_df["pred_price"] - out_df["actual_price"]).abs()
+    mae_all = float(abs_err.mean())
+    rmse_all = float(
+        math.sqrt(float(((out_df["pred_price"] - out_df["actual_price"]) ** 2).mean()))
+    )
+    h_maes = {
+        h: float(abs_err[out_df["horizon"] == h].mean()) for h in range(1, HORIZON + 1)
+    }
+    vol_mae, vol_rmse = compute_volatile_metrics(df, out_df)
+    passed = all(v <= lim for v, lim in zip((rmse_all, vol_mae, vol_rmse), GUARDRAILS))
+
+    print(f"Calm-reordered origins: {n_reordered}/{n_folds}")
+    print(
+        f"HARF Summary | Full MAE={mae_all:.6f} | RMSE={rmse_all:.6f} | Volatile MAE={vol_mae:.6f} | "
+        f"Volatile RMSE={vol_rmse:.6f} | "
+        f"h1={h_maes[1]:.4f} h2={h_maes[2]:.4f} h3={h_maes[3]:.4f} h4={h_maes[4]:.4f} | "
+        f"elapsed={time.time() - t0:.1f}s"
+    )
+    print(f"Guardrails: {'PASS' if passed else 'FAIL'}")
+    print(f"Final Validation Score: {mae_all:.6f}")
+
+
+if __name__ == "__main__":
+    main()

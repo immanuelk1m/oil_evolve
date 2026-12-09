@@ -6,7 +6,7 @@ Each module implements a different code generation strategy:
 - diff_coder: Diff-based code generation (SEARCH/REPLACE patch modes)
 """
 
-from .base_coder import plan_and_code_query, RESPONSE_FORMAT  # noqa: F401
+from .base_coder import plan_and_code_query  # noqa: F401
 from .stepwise_coder import stepwise_plan_and_code_query  # noqa: F401
 from .diff_coder import (  # noqa: F401
     SearchReplacePatcher,

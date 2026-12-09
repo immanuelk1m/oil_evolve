@@ -1,5 +1,6 @@
 import copy
 import json
+import threading
 from pathlib import Path
 from typing import Type, TypeVar
 
@@ -17,7 +18,7 @@ def dumps_json(obj: dataclasses_json.DataClassJsonMixin):
     if isinstance(obj, Journal):
         obj = copy.deepcopy(obj)
         node2parent = {n.id: n.parent.id for n in obj.nodes if n.parent is not None}
-        node2best_local_node = {n.id: n.local_best_node.id for n in obj.nodes if n.local_best_node is not None and n.local_best_node.metric.value is not None}
+        node2best_local_node = {n.id: n.local_best_node.id for n in obj.nodes if n.local_best_node is not None}
         for n in obj.nodes:
             n.parent = None
             n.local_best_node = None
@@ -69,6 +70,13 @@ def loads_json(s: str, cls: Type[G]) -> G:
         for child_id, parent_id in obj_dict["node2parent"].items():
             id2nodes[child_id].parent = id2nodes[parent_id]
             id2nodes[child_id].__post_init__()
+        # Older journals dropped local_best links that pointed at the (metric-less) virtual root.
+        best_map = obj_dict.get("node2best_local_node", {})
+        root = obj.nodes[0] if obj.nodes else None
+        for n in obj.nodes:
+            n.child_count_lock = threading.Lock()
+            if n is not root:
+                n.local_best_node = id2nodes.get(best_map.get(n.id), root)
     return obj
 
 

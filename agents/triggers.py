@@ -1,33 +1,45 @@
 import logging
 
 from engine.search_node import SearchNode
+from engine.search_node import now_iso
 
-from engine.conditions import should_trigger_branch_fusion
 
 logger = logging.getLogger("MLEvolve")
 
 
 def should_check_data_leakage(agent, node: SearchNode) -> bool:
-    if node.metric is None or node.metric.is_worst:
+    if node.metric is None or node.metric.is_worst or node.metric.value is None:
+        return False
+    if getattr(node, "is_duplicate", False):
         return False
 
-    metric_value = node.metric.value
+    raw_mae = getattr(node, "raw_mae", None)
+    metric_value = raw_mae if raw_mae is not None else node.metric.value
     maximize = agent.metric_maximize
 
-    # Exact float equality almost never fires in practice: a leaked AUC lands
-    # on 0.99997, a leaked RMSE on 1.2e-08. Compare against a threshold instead,
-    # keeping the old exact-1.0 / exact-0.0 cases inside the new bounds.
     if maximize:
         is_extreme = (metric_value >= agent.acfg.leakage_max_threshold)
     else:
         is_extreme = (metric_value <= agent.acfg.leakage_min_threshold)
 
-    if is_extreme:
+    is_new_best_feasible = False
+    if getattr(agent.acfg, "leakage_audit_on_new_best", True) and getattr(node, "feasible", False):
+        best_val = agent.best_node.raw_mae if (agent.best_node and getattr(agent.best_node, "raw_mae", None) is not None) else agent.best_metric
+        if best_val is None:
+            is_new_best_feasible = True
+        elif maximize:
+            is_new_best_feasible = metric_value > best_val
+        else:
+            is_new_best_feasible = metric_value < best_val
+
+    if is_extreme or is_new_best_feasible:
+        reason = "extreme raw MAE" if is_extreme else "new feasible best candidate"
         logger.info(
-            f"Node {node.id} triggers data leakage check: "
-            f"extreme value {metric_value} (maximize={maximize})"
+            f"Node {node.id} triggers cross-family data leakage audit ({reason}): "
+            f"raw_mae={metric_value:.6f}, feasible={getattr(node, 'feasible', False)}"
         )
-    return is_extreme
+        return True
+    return False
 
 
 def get_patience_counter(agent, parent_node: SearchNode) -> tuple:
@@ -73,10 +85,9 @@ def get_patience_counter(agent, parent_node: SearchNode) -> tuple:
 
 
 def register_node(agent, node: SearchNode, prompt, parent_node=None, new_branch: bool = False):
-    import time
 
     node.prompt_input = agent._serialize_prompt(prompt)
-    node.created_time = time.strftime("%Y-%m-%dT%H:%M:%S")
+    node.created_time = now_iso()
 
     if new_branch:
         node.branch_id = agent.next_branch_id
@@ -87,3 +98,15 @@ def register_node(agent, node: SearchNode, prompt, parent_node=None, new_branch:
         node.branch_id = parent_node.branch_id
         if node.branch_id in agent.branch_all_nodes:
             agent.branch_all_nodes[node.branch_id].append(node)
+
+
+def plateau_state(agent, parent_node: SearchNode, label: str = "") -> tuple[bool, int, int, str]:
+    """(plateau?, success_patience, total_patience, branch best score text). A branch has plateaued after 2
+    successful or 5 total nodes without beating its best."""
+    success_patience, total_patience, best = get_patience_counter(agent, parent_node)
+    reasons = ([f"success_patience={success_patience}>=2"] if success_patience >= 2 else []) + \
+              ([f"total_patience={total_patience}>=5"] if total_patience >= 5 else [])
+    if reasons:
+        logger.warning(f"🔥 {label}PLATEAU DETECTED! Triggered by: {' AND '.join(reasons)}, using Magnitude-Based prompt")
+    best_text = "N/A (no successful nodes yet)" if best is None else f"{best:.4f}"
+    return bool(reasons), success_patience, total_patience, best_text

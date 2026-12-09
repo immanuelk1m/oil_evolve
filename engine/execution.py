@@ -4,6 +4,7 @@ import logging
 
 from engine.search_node import SearchNode
 from utils.metric import WorstMetricValue
+from engine.executor import submission_file
 
 logger = logging.getLogger("MLEvolve")
 
@@ -23,7 +24,7 @@ def validate_executed_node(agent, node: SearchNode):
     if node.is_buggy:
         return
 
-    submission_path = agent.cfg.workspace_dir / "submission" / f"submission_{node.id}.csv"
+    submission_path = submission_file(agent.cfg.workspace_dir, node.id)
     if not submission_path.exists():
         node.is_buggy = True
         node.metric = WorstMetricValue()

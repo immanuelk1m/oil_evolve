@@ -1,15 +1,11 @@
 from dataclasses import dataclass
 
-from llm import compile_prompt_to_md
-
 from engine.agent_search import AgentSearch as Agent
 from engine.executor import Interpreter
 from engine.search_node import Journal
-from engine.search_node import SearchNode
 from omegaconf import OmegaConf
 from rich.status import Status
 from config import load_task_desc, prep_agent_workspace, save_run, _load_cfg, prep_cfg
-from pathlib import Path
 
 @dataclass
 class Solution:

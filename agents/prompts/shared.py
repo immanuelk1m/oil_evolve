@@ -63,3 +63,42 @@ def get_internet_clarification(pretrain_model_dir: str = ""):
         "- **Do NOT question internet access concerns - all standard ML libraries and pretrained models are available during development."
     )
     return lines
+
+
+def build_change_plan_format(changes: list[list[str]], analysis: list[str], keep: list[str], guidance: list[str],
+                             fenced: bool = True) -> list[str]:
+    """The mandatory "CHANGES / WHY / HOW / KEEP UNCHANGED" plan format of improve, evolution and fusion.
+
+    changes: the Change #1 and Change #2 lines; analysis: the WHY/HOW block; keep: KEEP UNCHANGED items after the
+    random seed and data split; guidance: everything after the invalid-plan warning."""
+    fence = ["```"] if fenced else []
+    return [
+        "",
+        "⚠️ **MANDATORY FORMAT REQUIREMENT**",
+        "You MUST structure your plan using the following EXACT format:",
+        "",
+        *fence,
+        "CHANGES (list ALL modifications, one or multiple):",
+        "",
+        *changes[0],
+        "",
+        *changes[1],
+        "",
+        "[Add more changes if needed, but keep them focused and related]",
+        "",
+        "---",
+        "",
+        *analysis,
+        "",
+        "KEEP UNCHANGED (must explicitly list):",
+        "- Random seed: [specify value, e.g., 42]",
+        "- Data split: [must be identical to parent]",
+        *keep,
+        *fence,
+        "",
+        "⚠️ Plans that do not follow this structure will be considered invalid.",
+        "",
+        "---",
+        "",
+        *guidance,
+    ]

@@ -1,10 +1,11 @@
 """Node evaluation: backpropagate, check_improvement, get_node_reward."""
 
 import logging
-import time
 import random
 
 from engine.search_node import SearchNode
+from engine.conditions import get_step_progress
+from utils.metric import gain
 
 logger = logging.getLogger("MLEvolve")
 
@@ -28,24 +29,37 @@ def backpropagate(node: SearchNode, value: float, add_to_tree=True):
 
 
 def get_node_reward(agent, node: SearchNode):
-    reward = 0
+    if getattr(node, "is_duplicate", False):
+        return -0.5
 
     if node.is_buggy is True or node.is_buggy is None:
-        reward = -1
-    elif node.is_buggy is False and node.metric.value is None:
-        reward = -1
-    else:
-        if node.metric.value is not None and agent.best_metric is not None:
-            improvement = node.metric.value - agent.best_metric if node.metric.maximize else agent.best_metric - node.metric.value
-            if improvement > 0:
-                logger.info(f"Node {node.id} is better than the best node {agent.best_node.id} now!")
-                reward += 1.5
+        return -1.0
+    if node.metric is None or node.metric.value is None:
+        return -1.0
 
-        if node.parent and node.parent.stage != "root":
-            if node.parent.is_buggy is True:
-                reward += 1.5
-            else:
-                reward += 1
+    reward = 0.0
+    is_feasible = getattr(node, "feasible", True)
+
+    if is_feasible:
+        if agent.best_metric is not None:
+            if gain(node.metric.value, agent.best_metric, node.metric.maximize) > 0:
+                logger.info(f"Node {node.id} beats current FEASIBLE best {agent.best_node.id}!")
+                reward += 2.0
+        reward += 1.0
+    else:
+        # Near-miss execution-valid node: reward progress in penalized search_score vs parent
+        parent_val = (
+            node.parent.metric.value
+            if (node.parent and node.parent.metric and node.parent.metric.value is not None)
+            else None
+        )
+        if parent_val is not None:
+            reward += 0.5 if gain(node.metric.value, parent_val, node.metric.maximize) > 0 else -0.2
+        else:
+            reward += 0.1
+
+    if node.parent and node.parent.stage != "root" and node.parent.is_buggy is True:
+        reward += 0.5
     return reward
 
 
@@ -54,12 +68,9 @@ def check_improvement(agent, cur_node: SearchNode, parent_node: SearchNode):
     improvement = 0
     should_backpropagate = False
 
-    if (agent.search_start_time and
-        cur_node.stage != "root" and
-        cur_node.branch_id is not None):
+    if (cur_node.stage != "root" and cur_node.branch_id is not None):
 
-        time_elapsed = time.time() - agent.search_start_time
-        time_progress = time_elapsed / agent.acfg.time_limit
+        step_progress = get_step_progress(agent)
 
         if not hasattr(agent, 'branch_node_count'):
             agent.branch_node_count = {}
@@ -72,15 +83,15 @@ def check_improvement(agent, cur_node: SearchNode, parent_node: SearchNode):
 
         scfg = agent.scfg
 
-        if time_progress >= scfg.force_backprop_late_threshold:
+        if step_progress >= scfg.force_backprop_late_threshold:
             if random.random() < scfg.force_backprop_late_prob:
                 force_backprop = True
-                logger.info(f"[Force Backprop] Late stage ({time_progress:.1%}), "
+                logger.info(f"[Force Backprop] Late stage (step_progress={step_progress:.1%}), "
                         f"node {cur_node.id} (stage={cur_node.stage}, branch={branch_id}, #{current_count})")
 
-        elif time_progress >= scfg.force_backprop_mid_threshold and current_count % scfg.force_backprop_mid_modulo == 0:
+        elif step_progress >= scfg.force_backprop_mid_threshold and current_count % scfg.force_backprop_mid_modulo == 0:
             force_backprop = True
-            logger.info(f"[Force Backprop] Mid stage ({time_progress:.1%}), "
+            logger.info(f"[Force Backprop] Mid stage (step_progress={step_progress:.1%}), "
                        f"branch {branch_id} node #{current_count}, "
                        f"node {cur_node.id} (stage={cur_node.stage})")
 
@@ -115,12 +126,7 @@ def check_improvement(agent, cur_node: SearchNode, parent_node: SearchNode):
 
                     local_best = cur_node.local_best_node
                     if local_best and local_best.metric and local_best.metric.value is not None:
-                        if agent.metric_maximize:
-                            is_better = cur_node.metric.value > local_best.metric.value
-                        else:
-                            is_better = cur_node.metric.value < local_best.metric.value
-
-                        if is_better:
+                        if gain(cur_node.metric.value, local_best.metric.value, agent.metric_maximize) > 0:
                             cur_node.local_best_node = cur_node
                             logger.info(f"  └─ Updated local_best: {cur_node.metric.value:.4f} "
                                       f"(prev: {local_best.metric.value:.4f})")
@@ -132,6 +138,13 @@ def check_improvement(agent, cur_node: SearchNode, parent_node: SearchNode):
                 backpropagate(cur_node, reward)
                 return True
 
+    if getattr(cur_node, "is_duplicate", False):
+        cur_node.is_terminal = True
+        cur_node.continue_improve = False
+        reward = get_node_reward(agent, cur_node)
+        backpropagate(cur_node, reward)
+        return True
+
     local_best_node = cur_node.local_best_node
     local_best_metric = local_best_node.metric.value
 
@@ -141,8 +154,7 @@ def check_improvement(agent, cur_node: SearchNode, parent_node: SearchNode):
             logger.info(f"[eval] debug success for {parent_node.id}")
             if new_metric:
                 if local_best_metric:
-                    debug_improvement = new_metric - local_best_metric if agent.metric_maximize else local_best_metric - new_metric
-                    if debug_improvement > 0:
+                    if gain(new_metric, local_best_metric, agent.metric_maximize) > 0:
                         cur_node.local_best_node = cur_node
                     cur_node.continue_improve = True
                     should_backpropagate = False
@@ -154,7 +166,7 @@ def check_improvement(agent, cur_node: SearchNode, parent_node: SearchNode):
                 should_backpropagate = True
 
         if new_metric is not None and local_best_metric is not None:
-            improvement = new_metric - local_best_metric if agent.metric_maximize else local_best_metric - new_metric
+            improvement = gain(new_metric, local_best_metric, agent.metric_maximize)
             if improvement < agent.scfg.metric_improvement_threshold and local_best_node.improve_failure_depth < agent.scfg.max_improve_failure:
                 local_best_node.improve_failure_depth += 1
                 action = "continue"
@@ -188,6 +200,4 @@ def check_improvement(agent, cur_node: SearchNode, parent_node: SearchNode):
     if should_backpropagate:
         reward = get_node_reward(agent, cur_node)
         backpropagate(cur_node, reward)
-    else:
-        agent.current_node_list.append(cur_node)
     return should_backpropagate

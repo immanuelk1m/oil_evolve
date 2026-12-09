@@ -254,7 +254,6 @@ def clean_task_desc(task_desc: str, cfg) -> str:
     """Clean task_desc with LLM (remove env-only noise, keep core task); append sample_submission format if present."""
     from llm import compile_prompt_to_md, query
 
-    acfg = cfg.agent
     alignment_rule = (
         "\n\n"
         + "=" * 60 + "\n"
@@ -296,10 +295,8 @@ def clean_task_desc(task_desc: str, cfg) -> str:
         cleaned_desc = query(
             system_message=prompt,
             user_message=None,
-            model=acfg.code.model,
-            stage="code",
-            temperature=0.0,
-            cfg=cfg
+            role="result_parse",
+            cfg=cfg,
         )
         cleaned_desc = cleaned_desc.strip()
         if not cleaned_desc:
@@ -326,7 +323,7 @@ def clean_task_desc(task_desc: str, cfg) -> str:
                 submission_format = "\n\n" + "=" * 60 + "\n"
                 submission_format += "**REQUIRED SUBMISSION FORMAT**\n"
                 submission_format += "=" * 60 + "\n"
-                submission_format += f"The final submission file must match this format (including column names and row order):\n\n"
+                submission_format += "The final submission file must match this format (including column names and row order):\n\n"
                 submission_format += df.to_string(index=False)
                 submission_format += f"\n\n(Showing first {len(df)} rows as example)\n"
                 submission_format += "=" * 60

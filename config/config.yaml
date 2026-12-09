@@ -1,110 +1,150 @@
 # ============================================================
-#  Data & paths
+#  Data & paths (HARF Pure Zero-Shot Chronos-2 + Retrieval)
 # ============================================================
-data_dir: null
-dataset_dir: ""  # path to mle-bench dataset root, e.g. /data/mle-bench
-desc_file: null
+data_dir: harf_task/data
+desc_file: harf_task/description.md
 goal: null
 eval: null
-exp_name: null
-exp_id: ""
+exp_name: harf_chronos2
+exp_id: harf_chronos2
 
 log_dir: ./runs
 log_level: INFO
 workspace_dir: ./runs
-preprocess_data: True
+preprocess_data: False
 copy_data: False
 
-# Resource
-start_cpu_id: 0
-cpu_number: 21
+# Resources (i9-12900: 24 threads; 2x RTX A5000). Each of the parallel_search_num slots is pinned to
+# cpu_number / parallel_search_num cores; harf_runtime uses those cores for its per-origin workers.
+cpu_number: 24
 
 # Model paths
-torch_hub_dir: ""       # path to torch hub cache, e.g. /data/pretrain_models/torch_models
-pretrain_model_dir: ""  # path to pretrained model weights, e.g. /data/pretrain_models
+torch_hub_dir: ""
+pretrain_model_dir: ""
+
+# Resume: path to a prior run dir (runs/<exp_name>). agent.steps then means ADDITIONAL steps.
+resume_from: null
+
+# Seed baseline HARF solution
+init_solution:
+  use: True
+  path: harf_task/seed_harf_baseline.py
 
 # ============================================================
 #  Code execution
 # ============================================================
 exec:
-  timeout: 32400
+  timeout: 1800                # Per-node safety timeout (30m) against infinite loops
   agent_file_name: runfile.py
 
 # ============================================================
-#  Agent config
+#  Agent config (Step-100 only, no wall-clock expiration)
 # ============================================================
 agent:
 
   # --- Basic run params ---
-  steps: 500
-  time_limit: 43200          # 12h
-  initial_drafts: 3
+  steps: 100
+  initial_drafts: 4
   seed: 42
-  data_preview: True
 
-  # --- LLM models ---
-  code:
-    model: gemini-3-pro-preview
-    temp: 1
-    base_url: ""   # Gemini API endpoint
-    api_key: ""    # Gemini API key
-    # max_tokens: 16384    # output budget per call (default 16384)
-    # backend: openai      # force transport: openai | gemini (default: inferred from model name)
-  feedback:
-    model: gemini-3-pro-preview
-    temp: 1
-    base_url: ""   # Gemini API endpoint
-    api_key: ""    # Gemini API key
-    # max_tokens: 16384
-    # backend: openai
+  # --- Per-role CLI models (agy -p / claude -p / codex exec) ---
+  models:
+    # 1. 전략 · 탐색 (호출 적음, 깊이 중요 -> high 집중)
+    draft:
+      model: gemini-4-neon
+      effort: high
+      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
 
-  # --- Submission check ---
+    planner:
+      model: gemini-4-neon
+      effort: high
+      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
+
+    evolution:
+      model: gemini-4-neon
+      effort: high
+      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
+
+    fusion:
+      model: gemini-4-neon
+      effort: high
+      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
+
+    aggregation:
+      model: claude-opus-5-5
+      effort: high
+
+    # 2. 코드 구현 · 수정 (호출 많음, Diff 정확도 중요 -> Sonnet 통일)
+    coder:
+      model: claude-sonnet-5-5
+      effort: medium
+
+    improve:
+      model: gemini-4-neon
+      effort: medium
+      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
+
+    debug:
+      model: claude-sonnet-5-5
+      effort: medium
+
+    # 3. 검증 · 파싱 (매 스텝 호출 -> 교차 검증 + 지연 최소화)
+    code_review:
+      model: claude-sonnet-5-5
+      effort: medium
+
+    data_leakage:
+      model: gpt-6.2-sol
+      effort: medium
+
+    result_parse:
+      model: claude-sonnet-5-5
+      effort: medium
+
+  # --- Submission & leakage check ---
   check_data_leakage: True
-  # A metric at or beyond these bounds triggers the data-leakage check.
+  leakage_audit_on_new_best: True   # Always cross-audit every new best with gpt-6.2-sol
   leakage_max_threshold: 0.999
-  leakage_min_threshold: 1e-6
+  leakage_min_threshold: 3.90       # Audit any suspiciously low oil MAE (< 3.90 vs 4.146 baseline)
 
   # --- Code gen mode ---
-  use_diff_mode: True                 # Multi-Mode Codegen
-  use_stepwise_generation: True       # Multi-Mode Codegen
+  use_diff_mode: True
+  use_stepwise_generation: False    # Direct focused generation for clean single-pipeline HARF
 
-  # --- Triggered-action master switches (ablation use) ---
-  use_evolution: True                # intra-branch evolution on stagnation
-  use_fusion: True                   # cross-branch fusion on stagnation (>=6h)
-  use_aggregation: True              # multi-branch aggregation at root
+  # --- Triggered-action master switches ---
+  use_evolution: True
+  use_fusion: True                  # Single-pipeline architectural synthesis (NO ensembling)
+  use_aggregation: True             # Single-pipeline synthesis by claude-opus-5-5 (NO ensembling)
 
   # --- Branch strategy ---
   fusion_vs_evolution_prob: 0.3
   branch_fusion_trigger_prob: 1.0
   max_fusion_drafts: 2
 
-  # --- Global memory ---
+  # --- Global memory (strictly local sentence-transformers + FAISS) ---
   use_global_memory: True
   memory_similarity_threshold: 0.7
-  memory_embedding_device: cuda
-  memory_embedding_model_path: "BAAI/bge-base-en-v1.5"  # HuggingFace model name or local path
+  memory_embedding_device: cpu
+  memory_embedding_model_path: "BAAI/bge-base-en-v1.5"
 
   # --------------------------------------------------------
-  #  Search tree params
+  #  Search tree params (step-ratio driven across 100 steps)
   # --------------------------------------------------------
   search:
-    # Parallel & resources
-    parallel_search_num: 3
-    num_gpus: 1
+    parallel_search_num: 4          # 4 parallel workers; each one runs Chronos-2 on both GPUs
 
-    # Node expansion limits
-    num_drafts: 5
+    # Node expansion limits (Seed + 3 seed-anchored single-axis branches = 4 total)
+    num_drafts: 4
     num_bugs: 1
     num_improves: 3
     topk_max_improves: 10
 
-    # Debug depth
-    max_debug_depth: 20
-    back_debug_depth: 3
-    debug_prob: 1
+    # Debug depth (technical execution errors ONLY; guardrail near-misses go to improve)
+    max_debug_depth: 2
+    back_debug_depth: 1
 
     # Improvement criteria
-    metric_improvement_threshold: 0.0001
+    metric_improvement_threshold: 0.0005
     max_improve_failure: 3
 
     # Stagnation detection
@@ -113,10 +153,10 @@ agent:
     stagnation_window: 4
     top_candidates_size: 20
 
-    # Explore-exploit soft switch
-    explore_switch_start: 0.5
-    explore_switch_end: 0.7
-    min_exploration_weight: 0.2       # Top-K enabled
+    # Explore-exploit soft switch (step_progress 0.50 -> 0.70, i.e., steps 50..70)
+    explore_switch_start: 0.50
+    explore_switch_end: 0.70
+    min_exploration_weight: 0.2
 
     # Top-K node selection
     topk_early_k: 5
@@ -124,20 +164,19 @@ agent:
     topk_late_k: 3
     topk_late_max_per_branch: 2
 
-    # Force backprop
+    # Force backprop (step_progress 0.40 -> step 40, 0.80 -> step 80)
     force_backprop_late_threshold: 0.80
     force_backprop_late_prob: 0.5
-    force_backprop_mid_threshold: 0.4
+    force_backprop_mid_threshold: 0.40
     force_backprop_mid_modulo: 3
     recent_best_window: 4
 
-    # Multi-branch fusion conditions
-    fusion_min_time_hours: 6
-    fusion_max_time_hours: 10
+    # Cross-branch architectural fusion window (step ratios: steps 45..90)
+    fusion_min_step_ratio: 0.45
+    fusion_max_step_ratio: 0.90
     fusion_min_successful_nodes: 2
     fusion_min_branches: 2
 
-    # Stagnation detection master switch (ablation: set False for vanilla MCTS baseline)
     use_stagnation_detection: True
 
   # --------------------------------------------------------
@@ -150,10 +189,10 @@ agent:
     phase_ratios: [0.3, 0.7]
 
 # ============================================================
-#  Cold-start knowledge
+#  Cold-start knowledge (disabled for HARF custom domain)
 # ============================================================
 coldstart:
-  use_coldstart: True                 # Cold-start KB enabled
+  use_coldstart: False
   task_json_path: "engine/coldstart/competition_tag_classified.json"
   model_json_path: "engine/coldstart/models_guidance_classified.json"
   description: ""

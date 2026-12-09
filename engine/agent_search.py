@@ -5,8 +5,8 @@ import random
 import time
 from typing import Callable, List, Dict, Optional
 
-from engine.executor import ExecutionResult
-from engine.search_node import SearchNode, Journal
+from engine.executor import ExecutionResult, syntax_error_result
+from engine.search_node import now_iso, SearchNode, Journal
 import utils.data_preview as data_preview
 from config import Config
 from utils.metric import WorstMetricValue
@@ -21,13 +21,14 @@ from agents import (
 )
 from agents.triggers import register_node
 from engine import node_selection, evaluation, execution, solution_manager
-from engine.conditions import is_branch_stagnant
+from engine.conditions import get_step_progress, is_branch_stagnant
+from engine.validation import compute_normalized_code_hash
 from utils.data_preview import clean_task_desc
 
 logger = logging.getLogger("MLEvolve")
 
 
-ExecCallbackType = Callable[[str, bool], ExecutionResult]
+ExecCallbackType = Callable[[str, str], ExecutionResult]  # (code, node id)
 
 class AgentSearch:
     def __init__(
@@ -43,15 +44,13 @@ class AgentSearch:
         self.journal = journal
         self.data_preview: str | None = None
         self.current_step = 0
-        self.current_node: SearchNode | None = None
-        self.all_root = True
         self.virtual_root = SearchNode(parent=None, plan="(root)", code="", metric=WorstMetricValue(),
                                      stage="root")
-        self.current_node_list = []
         self.journal.append(self.virtual_root)
-        self.best_metric: float = None
         self.best_node: SearchNode = None
-        self.search_start_time = None
+        # normalized code / rounded prediction fingerprints of every node (run.py refills them on resume)
+        self.seen_code_hashes: set[str] = set()
+        self.seen_pred_hashes: set[str] = set()
         self.journal_lock = threading.Lock()
         self.save_node_lock = threading.Lock()
         self.start_time = time.time()
@@ -69,13 +68,7 @@ class AgentSearch:
         self.top_candidates: List[SearchNode] = []
 
         # Performance stagnation detection
-        self.best_metric_history = []
         self.stagnation_threshold = self.scfg.stagnation_window
-        self.post_process_triggered = False
-        self.post_process_attempts = 0
-        self.max_post_process_attempts = 4
-        self.improve_attempts_count = 0
-        self.last_successful_improve_step = 0
 
         self.fusion_draft_count = 0
         self.max_fusion_drafts = cfg.agent.max_fusion_drafts
@@ -131,25 +124,37 @@ class AgentSearch:
         return node.id is self.virtual_root.id
 
     def _skip_unchanged_candidate(self, node: SearchNode) -> bool:
-        parent = node.parent
-        if parent is None or parent.exec_time is None or node.code.strip() != parent.code.strip():
-            return False
-
+        """Block duplicate code against ANY prior executed/in-flight node across the entire tree."""
+        code_hash = compute_normalized_code_hash(node.code)
+        node.code_hash = code_hash
         with self.journal_lock:
+            if code_hash not in self.seen_code_hashes:
+                self.seen_code_hashes.add(code_hash)
+                return False
+
             if node.execution_skipped:
                 return True
             node.execution_skipped = True
+            node.is_duplicate = True
             node.is_terminal = True
             node.pending_execution = False
             node.metric = WorstMetricValue()
-            node.analysis = "Execution skipped: final code is unchanged from the executed parent."
-            node.finish_time = time.strftime("%Y-%m-%dT%H:%M:%S")
+            node.analysis = f"Execution skipped: normalized code duplicate (code_hash={code_hash}) of an existing node."
+            node.finish_time = now_iso()
             self.journal.append(node)
-        logger.info("[skip] node %s has unchanged code from executed parent %s", node.id, parent.id)
+        logger.info("[skip] node %s matches existing code_hash=%s — skipped", node.id, code_hash)
         return True
 
     def _review_candidate(self, node: SearchNode) -> None:
+        if syntax_error_result(node.code) is not None:
+            # Interpreter.run reports the compile error without a subprocess; the node
+            # then goes straight to debug instead of an LLM review round-trip.
+            logger.info(f"Node {node.id} does not compile, skipping code review")
+            return
         reviewed_code = code_review_agent.run(self, node)
+        if reviewed_code.strip() != node.code.strip() and syntax_error_result(reviewed_code) is not None:
+            logger.warning(f"Node {node.id} review patch breaks compilation, keeping pre-review code")
+            return
         if reviewed_code.strip() != node.code.strip():
             logger.info(f"Node {node.id} code has been reviewed and modified")
             node.code = reviewed_code
@@ -188,7 +193,7 @@ class AgentSearch:
                 if self.is_root(parent_node):
                     if parent_node.reached_child_limit(scfg=self.scfg):
                         logger.info("🎯 Regular draft limit reached, triggering multi-branch aggregation (conditions already checked in select())")
-                        result_node = aggregation_agent.run(self, mode="node", parent_node=parent_node)
+                        result_node = aggregation_agent.run(self, parent_node=parent_node)
                         if result_node:
                             result_node.lock = True
                             logger.info(f"[_run_single_step] Aggregation branch node {result_node.id} is locked.")
@@ -203,11 +208,8 @@ class AgentSearch:
                     result_node = debug_agent.run(self, parent_node)
 
                 elif parent_node.is_buggy is False:
-                    can_use_fusion = False
-                    if self.search_start_time:
-                        elapsed_time = time.time() - self.search_start_time
-                        if elapsed_time >= self.acfg.time_limit / 2:
-                            can_use_fusion = True
+                    step_progress = get_step_progress(self)
+                    can_use_fusion = step_progress >= float(getattr(self.scfg, "fusion_min_step_ratio", 0.45))
                     is_from_topk = getattr(parent_node, '_topk_triggered', False)
                     stagnation_threshold = self.scfg.topk_stagnation_threshold if is_from_topk else self.scfg.branch_stagnation_threshold
                     if is_from_topk:
@@ -218,10 +220,10 @@ class AgentSearch:
                         fus_ok = getattr(self.acfg, "use_fusion", True) and can_use_fusion
                         if evo_ok and fus_ok:
                             if random.random() < self.acfg.fusion_vs_evolution_prob:
-                                logger.info(f"🎯 Triggering fusion for stagnant node {parent_node.id} (after 6h)")
+                                logger.info(f"🎯 Triggering fusion for stagnant node {parent_node.id} (step_progress={step_progress:.1%})")
                                 result_node = fusion_agent.run(self, parent_node)
                             else:
-                                logger.info(f"🎯 Triggering intra-branch evolution for stagnant node {parent_node.id} (after 6h)")
+                                logger.info(f"🎯 Triggering intra-branch evolution for stagnant node {parent_node.id} (step_progress={step_progress:.1%})")
                                 result_node = evolution_agent.run(self, parent_node)
                         elif fus_ok:
                             logger.info(f"🎯 Triggering fusion for stagnant node {parent_node.id} (evolution disabled)")
@@ -252,27 +254,7 @@ class AgentSearch:
                         logger.info(f"Node {result_node.id} code generated and reviewed, execution deferred")
                         result_node.pending_execution = True
                         return _root, result_node
-                    exe_res = exec_callback(result_node.code, result_node.id, True)
-                    result_node = result_parse_agent.run(self,
-                        node=result_node,
-                        exec_result=exe_res
-                    )
-                    execution.validate_executed_node(self, result_node)
-                    logger.info(f"The metric value of node {result_node.id} is {result_node.metric.value}.")
-                    result_node.finish_time = time.strftime("%Y-%m-%dT%H:%M:%S")
-
-                    if parent_node.is_buggy and result_node.is_buggy is False:
-                        parent_node.is_debug_success = True
-
-                    _root = evaluation.check_improvement(self, result_node, parent_node)
-                    with self.journal_lock:
-                        if self.best_node and result_node.metric.maximize and self.best_node.metric.maximize != result_node.metric.maximize:
-                            logger.warning(
-                                "New node's metric is inconsistent with metrics in the journal. Returning to the parent node to regenerate.")
-                            raise ValueError(
-                                "New node's metric is inconsistent with metrics in the journal. Returning to the parent node to regenerate.")
-                        else:
-                            self.journal.append(result_node)
+                    result_node, _root = self._execute_and_register(result_node, parent_node, exec_callback)
 
             except Exception as e:
                 logger.warning(f"Step failed for parent {parent_node.id}, rolling back expected child count and propagating zero reward.")
@@ -294,7 +276,6 @@ class AgentSearch:
     ) -> SearchNode | None:
         if not self.journal.nodes or self.data_preview is None:
             self.update_data_preview()
-            self.search_start_time = time.time()
 
         if not node or node.stage == "root" or node.execution_skipped:
             node = node_selection.select_with_soft_switch(self)
@@ -310,8 +291,7 @@ class AgentSearch:
 
         if result_node:
             metric_value = result_node.metric.value if result_node.metric else None
-            best_metric = self.best_node.metric.value if (self.best_node and self.best_node.metric) else None
-            logger.info(f"[step] {node.id} → {result_node.id}: metric={metric_value}, best={best_metric}")
+            logger.info(f"[step] {node.id} → {result_node.id}: metric={metric_value}, best={self.best_metric}")
 
         if result_node and result_node.metric and result_node.metric.value is not None:
             solution_manager.update_best_solution(self, result_node)
@@ -321,17 +301,42 @@ class AgentSearch:
         # Cumulative stats
         total_nodes = len(self.journal)
         n_branches = len(self.branch_all_nodes)
-        best_val = self.best_node.metric.value if (self.best_node and self.best_node.metric) else None
-        logger.info(f"[stats] step={self.current_step}, nodes={total_nodes}, branches={n_branches}, best={best_val}")
+        logger.info(f"[stats] step={self.current_step}, nodes={total_nodes}, branches={n_branches}, best={self.best_metric}")
 
         if _root or result_node is None:
             return self.virtual_root
         else:
             return result_node
 
+    @property
+    def best_metric(self) -> float | None:
+        """Search score of the current best node (None before the first feasible pass)."""
+        return self.best_node.metric.value if (self.best_node and self.best_node.metric) else None
+
+    def _execute_and_register(self, node: SearchNode, parent_node: SearchNode | None,
+                              exec_callback: ExecCallbackType) -> tuple[SearchNode, bool]:
+        """Run the node, parse and validate its result, score it against its branch and add it to the journal.
+        Returns the parsed node and whether the search should restart from the root."""
+        exe_res = exec_callback(node.code, node.id)
+        node = result_parse_agent.run(self, node=node, exec_result=exe_res)
+        execution.validate_executed_node(self, node)
+        logger.info(f"Node {node.id} executed: metric={node.metric.value}, is_buggy={node.is_buggy}")
+        node.finish_time = now_iso()
+
+        if parent_node and parent_node.is_buggy and node.is_buggy is False:
+            parent_node.is_debug_success = True
+
+        to_root = evaluation.check_improvement(self, node, parent_node)
+        with self.journal_lock:
+            if self.best_node and node.metric.maximize and self.best_node.metric.maximize != node.metric.maximize:
+                raise ValueError("New node's metric is inconsistent with metrics in the journal. "
+                                 "Returning to the parent node to regenerate.")
+            self.journal.append(node)
+        return node, to_root
+
     def execute_deferred_node(self, node: SearchNode, exec_callback: ExecCallbackType) -> SearchNode:
         """Execute a node that was generated and reviewed but not yet run (pending_execution=True)."""
-        if not hasattr(node, 'pending_execution') or not node.pending_execution:
+        if not getattr(node, "pending_execution", False):
             logger.warning(f"Node {node.id} is not marked for deferred execution")
             return node
 
@@ -340,38 +345,11 @@ class AgentSearch:
 
         logger.info(f"Executing deferred node {node.id}")
         parent_node = node.parent
-
         try:
-            exe_res = exec_callback(node.code, node.id, True)
-            node = result_parse_agent.run(self,
-                node=node,
-                exec_result=exe_res
-            )
-
-            execution.validate_executed_node(self, node)
-
-            logger.info(f"Node {node.id} execution completed: metric={node.metric.value}, is_buggy={node.is_buggy}")
-
-            node.finish_time = time.strftime("%Y-%m-%dT%H:%M:%S")
-
-            if parent_node and parent_node.is_buggy and node.is_buggy is False:
-                parent_node.is_debug_success = True
-
-            _root = evaluation.check_improvement(self, node, parent_node)
-
-            with self.journal_lock:
-                if self.best_node and node.metric.maximize and self.best_node.metric.maximize != node.metric.maximize:
-                    logger.warning("New node's metric is inconsistent with metrics in the journal")
-                    raise ValueError("New node's metric is inconsistent with metrics in the journal")
-                else:
-                    self.journal.append(node)
-                    logger.info(f"Node {node.id} added to journal")
-
+            node, _ = self._execute_and_register(node, parent_node, exec_callback)
             node.pending_execution = False
             solution_manager.update_best_solution(self, node)
-
             return node
-
         except Exception as e:
             logger.exception(f"Exception during deferred node execution: {e}")
             evaluation.backpropagate(node=parent_node, value=0, add_to_tree=False)

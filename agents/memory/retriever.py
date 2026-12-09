@@ -45,114 +45,33 @@ class HybridRetriever:
         self.records: List[Any] = []
         self.texts: List[str] = []
 
-    def build_index(self, records: List[Any], texts: List[str]):
-        """
-        Build both BM25 and vector indexes
+    def _rebuild_bm25(self):
+        self.bm25_corpus = [text.lower().split() for text in self.texts]
+        self.bm25 = BM25Okapi(self.bm25_corpus)
 
-        Args:
-            records: List of record objects
-            texts: List of text strings (corresponding to records)
-        """
+    def build_index(self, records: List[Any], texts: List[str]):
+        """Build the BM25 and vector indexes for `records` (texts[i] describes records[i])."""
         self.records = records
         self.texts = texts
-
-        # Build BM25 index
-        tokenized_corpus = [text.lower().split() for text in texts]
-        self.bm25_corpus = tokenized_corpus
-        self.bm25 = BM25Okapi(tokenized_corpus)
-
-        # Build vector index
+        self._rebuild_bm25()
         logger.info(f"Computing embeddings for {len(texts)} texts...")
-        embeddings = self.embedding_model.encode(texts, show_progress_bar=True)
-        self.vectors = embeddings
+        self.vectors = self.embedding_model.encode(texts, show_progress_bar=True)
         self.vector_index = faiss.IndexFlatL2(self.dimension)
-        self.vector_index.add(embeddings)
+        self.vector_index.add(self.vectors)
         logger.info(f"Built vector index with {len(texts)} vectors")
 
-    def save_index(self, embeddings_path: str, index_path: str):
-        """
-        Save embeddings and FAISS index to disk
-
-        Args:
-            embeddings_path: Path to save embeddings (.npy)
-            index_path: Path to save FAISS index
-        """
-        if self.vectors is None or self.vector_index is None:
-            raise ValueError("No index to save. Build index first.")
-
-        # Save embeddings as numpy array
-        np.save(embeddings_path, self.vectors)
-
-        # Save FAISS index
-        faiss.write_index(self.vector_index, index_path)
-
-    def load_index(self, records: List[Any], texts: List[str], embeddings_path: str, index_path: str):
-        """
-        Load embeddings and FAISS index from disk
-
-        Args:
-            records: List of record objects
-            texts: List of text strings (corresponding to records)
-            embeddings_path: Path to load embeddings (.npy)
-            index_path: Path to load FAISS index
-        """
-        self.records = records
-        self.texts = texts
-
-        # Load embeddings
-        self.vectors = np.load(embeddings_path)
-
-        # Load FAISS index
-        self.vector_index = faiss.read_index(index_path)
-
-        # Validate dimensions
-        if self.vectors.shape[0] != len(records):
-            raise ValueError(f"Embeddings count ({self.vectors.shape[0]}) doesn't match records count ({len(records)})")
-
-        if self.vectors.shape[1] != self.dimension:
-            raise ValueError(f"Embedding dimension ({self.vectors.shape[1]}) doesn't match expected ({self.dimension})")
-
-        # Rebuild BM25 index (lightweight, always rebuild)
-        tokenized_corpus = [text.lower().split() for text in texts]
-        self.bm25_corpus = tokenized_corpus
-        self.bm25 = BM25Okapi(tokenized_corpus)
-
     def add_to_index(self, new_records: List[Any], new_texts: List[str]):
-        """
-        Add new records to existing index (incremental update)
-
-        Args:
-            new_records: New record objects to add
-            new_texts: New text strings (corresponding to new_records)
-        """
+        """Add records incrementally. `self.records` is the memory layer's list, which already holds them."""
         if not new_records or not new_texts:
             return
-
-        # Compute embeddings for new texts only
         logger.info(f"Computing embeddings for {len(new_texts)} new texts...")
         new_embeddings = self.embedding_model.encode(new_texts, show_progress_bar=len(new_texts) > 5)
-
-        # Note: Don't extend self.records here!
-        # The records list is shared with the memory layer, which has already added the new records.
-        # We only need to extend texts (which is local to retriever)
         self.texts.extend(new_texts)
-
-        # Update vector index
-        if self.vectors is not None:
-            self.vectors = np.vstack([self.vectors, new_embeddings])
-        else:
-            self.vectors = new_embeddings
-
+        self.vectors = new_embeddings if self.vectors is None else np.vstack([self.vectors, new_embeddings])
         if self.vector_index is None:
             self.vector_index = faiss.IndexFlatL2(self.dimension)
-
         self.vector_index.add(new_embeddings)
-
-        # Rebuild BM25 index (always rebuild, it's fast)
-        tokenized_corpus = [text.lower().split() for text in self.texts]
-        self.bm25_corpus = tokenized_corpus
-        self.bm25 = BM25Okapi(tokenized_corpus)
-
+        self._rebuild_bm25()
         logger.info(f"Added {len(new_texts)} new vectors to index (total: {len(self.texts)})")
 
     def search(
@@ -163,7 +82,6 @@ class HybridRetriever:
         bm25_top_k: int = 50,
         vector_top_k: int = 50,
         rrf_k: int = 60,
-        return_scores: bool = False
     ) -> List[Tuple[Any, float]]:
         """
         Hybrid search using BM25 and vector search with RRF fusion
@@ -176,7 +94,6 @@ class HybridRetriever:
             bm25_top_k: Number of candidates from BM25 search
             vector_top_k: Number of candidates from vector search
             rrf_k: RRF constant (default 60)
-            return_scores: Whether to return similarity scores
 
         Returns:
             List of (record, score) tuples, sorted by RRF score (descending)

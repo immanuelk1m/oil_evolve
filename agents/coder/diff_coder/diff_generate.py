@@ -14,16 +14,25 @@ Each agent provides only:
 from __future__ import annotations
 
 import logging
-from typing import Dict, Any, Tuple, Union
+from typing import Dict, Any, Tuple
 
-from llm import generate
-from .prompts import build_base_diff_instructions, build_diff_format_suffix, DIFF_SYS_FORMAT
+from llm import generate, resolve_role_config
+from .prompts import build_base_diff_instructions, build_diff_format_suffix
 from .apply import apply_diff_with_retry, format_planning_result_for_plan
+from agents.prompts.assemble import build_model_prompt, opener
 
 logger = logging.getLogger("MLEvolve")
 
 
 # ============ Public API ============
+
+def diff_from_plan(agent_instance, planning_result: Dict[str, Any], stage_name: str, **diff_kwargs) -> Tuple[str, str]:
+    """Implement a planner's module/plan JSON as SEARCH/REPLACE edits. A failed plan raises, so the calling
+    agent falls back to a full rewrite."""
+    if not planning_result.get("parse_success", False):
+        raise RuntimeError(f"{stage_name} returned an empty plan, triggering outer fallback")
+    return diff_generate_and_apply(agent_instance=agent_instance, planning_result=planning_result, **diff_kwargs)
+
 
 def diff_generate_and_apply(
     agent_instance,
@@ -36,18 +45,15 @@ def diff_generate_and_apply(
     extra_user_sections: str = "",
     learning_guidance: str = "",
     max_diff_retries: int = 3,
+    role: str = "coder",
 ) -> Tuple[str, str]:
-    model_name = agent_instance.acfg.code.model
+    model_name = resolve_role_config(agent_instance.cfg, role)[0]
 
     plan_text = _format_plan_text(planning_result)
 
     base_instructions = build_base_diff_instructions(learning_guidance)
     diff_format = build_diff_format_suffix()
-    diff_instructions = (
-        f"{base_instructions}\n\n"
-        f"{diff_format}\n\n"
-        f"Response format: {DIFF_SYS_FORMAT}"
-    )
+    diff_instructions = f"{base_instructions}\n\n{diff_format}"  # diff_format already carries DIFF_SYS_FORMAT
 
     user_prompt_parts = [f"\n# Improvement Plan\n\n{plan_text}\n"]
     if extra_user_sections:
@@ -59,20 +65,20 @@ def diff_generate_and_apply(
         data_preview, parent_code, execution_output, extra_context,
     )
 
-    diff_prompt = _build_diff_model_prompt(model_name, introduction, user_prompt, assistant_text)
+    diff_prompt = build_model_prompt(model_name, introduction, user_prompt, assistant_text)
 
-    logger.info("Calling LLM to generate diff...")
+    logger.info("Calling LLM to generate diff (role=%s)...", role)
     diff_response = generate(
         prompt=diff_prompt,
-        temperature=agent_instance.acfg.code.temp,
         cfg=agent_instance.cfg,
+        role=role,
     )
 
     def regenerate_fn(current_code: str, retry_note: str) -> str:
         new_assistant = _build_assistant_text(
             data_preview, current_code, execution_output, extra_context,
         )
-        new_prompt = _build_diff_model_prompt(
+        new_prompt = build_model_prompt(
             model_name, introduction, user_prompt, new_assistant,
         )
         if retry_note:
@@ -82,11 +88,11 @@ def diff_generate_and_apply(
                 new_prompt = retry_note + "\n\n" + new_prompt
         return generate(
             prompt=new_prompt,
-            temperature=agent_instance.acfg.code.temp,
             cfg=agent_instance.cfg,
+            role=role,
         )
 
-    final_code, total_applied, _ = apply_diff_with_retry(
+    final_code, total_applied, _, _ = apply_diff_with_retry(
         diff_response, parent_code,
         max_retries=max_diff_retries,
         regenerate_fn=regenerate_fn,
@@ -136,10 +142,9 @@ def _build_assistant_text(
     wrapped_output = f"```\n{execution_output or '[No execution output provided]'}\n```"
 
     parts = [
-        "Let me approach this systematically.",
-        f"First, I'll examine the dataset:\n{data_preview}",
-        f"According to the improvement plan provided above, I will implement the specified enhancements "
-        f"to improve test set performance.",
+        opener(data_preview),
+        "According to the improvement plan provided above, I will implement the specified enhancements "
+        "to improve test set performance.",
         f"Regarding this task, I previously made attempts with the following code:\n{wrapped_code}",
         f"The execution of this code yielded the following results:\n{wrapped_output}",
     ]
@@ -150,18 +155,3 @@ def _build_assistant_text(
     parts.append("I will now implement the improvements according to the plan.")
 
     return "\n".join(parts)
-
-
-def _build_diff_model_prompt(
-    model_name: str,
-    introduction: str,
-    user_prompt: str,
-    assistant_text: str,
-) -> Union[str, Dict[str, str]]:
-    if (model_name or "").lower().startswith("gemini"):
-        return f"{introduction}\n\n{user_prompt}\n\n{assistant_text}"
-    return {
-        "system": introduction,
-        "user": user_prompt,
-        "assistant": assistant_text,
-    }

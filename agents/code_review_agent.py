@@ -1,13 +1,13 @@
 """Code Review Agent: LLM-based code review and fix for node code."""
 
 import logging
-import time
 from typing import cast
 
 from llm import FunctionSpec, query
 from engine.search_node import SearchNode
 from agents.prompts.validation_template_prompts import get_code_review_prompt
 from agents.prompts import get_internet_clarification
+from agents.prompts import harf_rules as R
 
 from agents.coder.diff_coder import SearchReplacePatcher
 
@@ -70,10 +70,20 @@ def run(agent, node: SearchNode) -> str:
     internet_clarification = get_internet_clarification(getattr(agent.cfg, "pretrain_model_dir", ""))
     if "Instructions" not in prompt:
         prompt["Instructions"] = {}
+    harf_compliance_rules = [
+        "CRITICAL HARF ARCHITECTURE CHECK:",
+        "1. " + R.ARCHITECTURE,
+        "2. STRICTLY FORBIDDEN: " + "; ".join(R.FORBIDDEN) + ".",
+        "3. Runtime contract: " + " ".join(R.RUNTIME),
+        "Use one modification axis per candidate. Remove overlapping regime or volatility gates and reuse feature and stress computations.",
+        "Keep diagnostics minimal. Remove multi-hundred-line date-specific reports and hardcoded historical MAE tables.",
+    ]
     if "Implementation guideline" in prompt["Instructions"]:
         prompt["Instructions"]["Implementation guideline"].extend(internet_clarification)
+        prompt["Instructions"]["Implementation guideline"].extend(harf_compliance_rules)
     else:
         prompt["Instructions"]["⚠️ Internet Access Clarification"] = internet_clarification
+        prompt["Instructions"]["⚠️ HARF Architectural Compliance"] = harf_compliance_rules
 
     use_diff_for_review = agent.acfg.use_diff_mode
     max_retries = 3
@@ -82,7 +92,6 @@ def run(agent, node: SearchNode) -> str:
         try:
             if attempt > 0:
                 logger.info(f"Code review retry attempt {attempt + 1}/{max_retries} for node {node.id}")
-                time.sleep(5)
 
             review_response = cast(
                 dict,
@@ -90,10 +99,8 @@ def run(agent, node: SearchNode) -> str:
                     system_message=prompt,
                     user_message=None,
                     func_spec=CODE_REVIEW_SPEC,
-                    model=agent.acfg.code.model,
-                    stage="code",
-                    temperature=agent.acfg.code.temp,
-                    cfg=agent.cfg
+                    role="code_review",
+                    cfg=agent.cfg,
                 ),
             )
 
@@ -138,7 +145,7 @@ def run(agent, node: SearchNode) -> str:
                     logger.warning(f"Code review violation: needs_revision=True but revised_code is empty/None - Will retry ({attempt + 1}/{max_retries})")
                     logger.info(f"Reasoning detail: {reasoning}", extra={"verbose": True})
                     continue
-                logger.error(f"Code review violation: needs_revision=True but revised_code is empty/None - Max retries reached, returning original code")
+                logger.error("Code review violation: needs_revision=True but revised_code is empty/None - Max retries reached, returning original code")
                 logger.info(f"Reasoning detail: {reasoning}", extra={"verbose": True})
                 return node.code
 
@@ -151,11 +158,8 @@ def run(agent, node: SearchNode) -> str:
             return node.code
 
         except Exception as e:
-            error_msg = f"Code review failed with exception: {e}"
-            if attempt < max_retries - 1:
-                logger.warning(f"{error_msg} - Will retry (attempt {attempt + 1}/{max_retries})")
-                continue
-            logger.error(f"{error_msg} - Max retries reached, returning original code")
+            # llm.query already retried the call; only an invalid answer (revision without code) is asked again
+            logger.warning(f"Code review failed with exception: {e} - original code kept")
             return node.code
 
     logger.error("Code review: Unexpected exit from retry loop, returning original code")

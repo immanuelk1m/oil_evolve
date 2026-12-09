@@ -13,17 +13,15 @@ from __future__ import annotations
 import logging
 from typing import Dict, Any
 
-from llm import generate, compile_prompt_to_md
-from llm.model_profiles import thinking_json_incompatible
+from llm import generate
 from utils.response import wrap_code
 from .base_planner import (
     PLANNING_ALLOWED_MODULES,
     PLANNING_JSON_FORMAT,
-    PLANNING_JSON_SCHEMA,
-    get_component_descriptions,
-    build_model_prompt,
-    parse_planning_response,
+    component_descriptions_text,
+    query_planning_json,
 )
+from agents.prompts.assemble import instructions_md, role_prompt
 
 logger = logging.getLogger("MLEvolve")
 
@@ -35,13 +33,10 @@ def generate_initial_plan(
     prompt_base: Dict[str, Any],
     data_preview: str,
     context: Dict[str, Any],
+    role: str = "planner",
 ) -> str:
-    initial_prompt_dict = prompt_base.copy()
-
-    component_descriptions = get_component_descriptions()
-    component_desc_parts = [f"- **{name}**: {desc}" for name, desc in component_descriptions.items()]
-    component_desc_text = "\n".join(component_desc_parts)
-    initial_prompt_dict["Available Components"] = component_desc_text
+    initial_prompt_dict = {**prompt_base, "Instructions": dict(prompt_base["Instructions"]),
+                           "Available Components": component_descriptions_text()}
 
     initial_prompt_dict["Instructions"]["Output Format"] = [
         "",
@@ -57,8 +52,7 @@ def generate_initial_plan(
         "- **Plan only**: DO NOT output any complete code snippets, markdown code blocks, or execution logs.",
     ]
 
-    instructions = "\n# Instructions\n\n"
-    instructions += compile_prompt_to_md(initial_prompt_dict["Instructions"], 2)
+    instructions = instructions_md(initial_prompt_dict["Instructions"])
 
     if "Available Components" in initial_prompt_dict:
         instructions += f"\n\n# Available Components\n\n{initial_prompt_dict['Available Components']}\n"
@@ -85,19 +79,13 @@ def generate_initial_plan(
         f"I will give a plan (only a plan no complete code or markdown code blocks)."
     )
 
-    model_name = agent_instance.acfg.code.model.lower()
-    prompt_complete = build_model_prompt(
-        model_name=model_name,
-        introduction=introduction,
-        user_prompt=user_prompt,
-        assistant_suffix=assistant_suffix,
-    )
+    prompt_complete = role_prompt(agent_instance, role, introduction, user_prompt, assistant_suffix)
 
     planning_response = generate(
         prompt=prompt_complete,
-        temperature=agent_instance.acfg.code.temp,
         cfg=agent_instance.cfg,
         json_schema=None,
+        role=role,
     )
 
     planning_text = planning_response.strip() if isinstance(planning_response, str) else str(planning_response).strip()
@@ -113,33 +101,15 @@ def refine_plan_to_json(
     prompt_base: Dict[str, Any],
     data_preview: str,
     context: Dict[str, Any],
+    role: str = "planner",
 ) -> Dict[str, Any]:
-    query_text = initial_plan_text
-
-    similar_success_records = agent_instance.global_memory.retrieve_similar_records(
-        query_text=query_text,
-        top_k=2,
-        alpha=0.5,
-        dissimilar=False,
-        label_filter=1,
-    )
-
-    similar_fail_records = agent_instance.global_memory.retrieve_similar_records(
-        query_text=query_text,
-        top_k=2,
-        alpha=0.5,
-        dissimilar=False,
-        label_filter=-1,
-    )
-
-    refinement_guidance = _build_refinement_guidance(similar_success_records, similar_fail_records)
-
-    component_descriptions = get_component_descriptions()
-    component_desc_parts = [f"- **{name}**: {desc}" for name, desc in component_descriptions.items()]
-    component_desc_text = "\n".join(component_desc_parts)
+    similar = {label: agent_instance.global_memory.retrieve_similar_records(
+        query_text=initial_plan_text, top_k=2, alpha=0.5, dissimilar=False, label_filter=label,
+    ) for label in (1, -1)}
+    refinement_guidance = _build_refinement_guidance(similar[1], similar[-1])
 
     user_prompt = _build_refine_user_prompt(
-        prompt_base, initial_plan_text, refinement_guidance, component_desc_text,
+        prompt_base, initial_plan_text, refinement_guidance, component_descriptions_text(),
     )
 
     if refinement_guidance:
@@ -171,94 +141,9 @@ def refine_plan_to_json(
             f"I will convert it into specific module-level modifications."
         )
 
-    model_name = agent_instance.acfg.code.model.lower()
-    planning_prompt_complete = build_model_prompt(
-        model_name=model_name,
-        introduction=introduction,
-        user_prompt=user_prompt,
-        assistant_suffix=assistant_suffix,
-    )
+    planning_prompt_complete = role_prompt(agent_instance, role, introduction, user_prompt, assistant_suffix)
 
-    json_schema = PLANNING_JSON_SCHEMA
-    max_retries = 3
-    planning_result = None
-
-    for attempt in range(max_retries):
-        logger.info(f"[RefinePlan] Calling LLM to generate JSON plan... (attempt {attempt + 1}/{max_retries})")
-
-        planning_response = generate(
-            prompt=planning_prompt_complete,
-            temperature=agent_instance.acfg.code.temp,
-            cfg=agent_instance.cfg,
-            json_schema=json_schema,
-        )
-
-        if not planning_response or (isinstance(planning_response, str) and not planning_response.strip()):
-            logger.warning(f"⚠️ RefinePlan attempt {attempt + 1}: Empty response from LLM")
-            if attempt < max_retries - 1:
-                continue
-            else:
-                return {
-                    "reason": "RefinePlan failed after retries (empty responses from LLM)",
-                    "module": [], "plan": {},
-                    "parse_success": False, "raw_response": "",
-                }
-
-        planning_result = parse_planning_response(planning_response)
-        parse_success = planning_result.get("parse_success", True)
-
-        if not parse_success:
-            logger.error(f"❌ RefinePlan attempt {attempt + 1}: JSON parsing failed")
-            if attempt < max_retries - 1:
-                continue
-            else:
-                raw = planning_result.get("raw_response", "")
-                if raw and thinking_json_incompatible(agent_instance.acfg.code.model):
-                    logger.warning("Qwen thinking mode: using raw response as fallback plan")
-                    return {
-                        "reason": raw,
-                        "module": [],
-                        "plan": {},
-                        "parse_success": True,
-                        "raw_response": raw,
-                    }
-                return planning_result
-
-        modules = planning_result.get("module", [])
-        plans = planning_result.get("plan", {})
-        has_plan = isinstance(plans, dict) and len(plans) > 0
-
-        if len(modules) > 0:
-            if len(plans) == 0:
-                logger.warning(f"⚠️ RefinePlan returned modules {modules} but empty 'plan' field.")
-                if attempt < max_retries - 1:
-                    continue
-                logger.warning("Proceeding with modules + reason only on last attempt.")
-            elif len(plans) < len(modules):
-                missing = set(modules) - set(plans.keys())
-                logger.warning(f"⚠️ RefinePlan returned modules {modules} but 'plan' missing keys: {missing}")
-
-            logger.info(f"[RefinePlan] Generated JSON plan with {len(modules)} modules")
-            return planning_result
-
-        elif has_plan:
-            plan_modules = list(plans.keys())
-            planning_result["module"] = plan_modules
-            logger.info(f"[RefinePlan] Generated JSON plan with {len(plan_modules)} modules (from plan keys)")
-            return planning_result
-
-        else:
-            logger.warning(f"⚠️ RefinePlan attempt {attempt + 1}: No modules selected and no plan provided")
-            if attempt < max_retries - 1:
-                continue
-
-    logger.warning("❌ RefinePlan failed after all retries, returning empty result (will trigger fallback)")
-    return {
-        "reason": "RefinePlan failed after retries (invalid responses), falling back to full rewrite",
-        "module": [], "plan": {},
-        "parse_success": False,
-        "raw_response": planning_result.get("raw_response", "") if planning_result else "",
-    }
+    return query_planning_json(agent_instance, planning_prompt_complete, role, "RefinePlan")
 
 
 # ============ Internal helpers ============
@@ -273,19 +158,14 @@ def _build_refinement_guidance(similar_success_records, similar_fail_records) ->
         "",
     ]
 
-    if similar_success_records:
-        guidance_parts.append("**✅ Successful Similar Experiments:**")
-        for idx, (record, score) in enumerate(similar_success_records, 1):
-            guidance_parts.append(f"{idx}. Plan: {record.description}")
-            guidance_parts.append(f"   Method: {record.method}")
-        guidance_parts.append("")
-
-    if similar_fail_records:
-        guidance_parts.append("**❌ Failed Similar Experiments (Avoid):**")
-        for idx, (record, score) in enumerate(similar_fail_records, 1):
-            guidance_parts.append(f"{idx}. Plan: {record.description}")
-            guidance_parts.append(f"   Method: {record.method}")
-        guidance_parts.append("")
+    for title, records in (("**✅ Successful Similar Experiments:**", similar_success_records),
+                           ("**❌ Failed Similar Experiments (Avoid):**", similar_fail_records)):
+        if records:
+            guidance_parts.append(title)
+            for idx, (record, _score) in enumerate(records, 1):
+                guidance_parts.append(f"{idx}. Plan: {record.description}")
+                guidance_parts.append(f"   Method: {record.method}")
+            guidance_parts.append("")
 
     logger.info(
         f"[RefinePlan] Retrieved {len(similar_success_records)} success "
@@ -332,7 +212,7 @@ def _build_refine_user_prompt(
             "- Consider the task requirements, current code state, and execution results (provided in assistant message)",
             "",
             "**Requirements:**",
-            f"- `reason`: Explain why these components are selected, considering the initial plan and how similar historical experiments inform the refinement.",
+            "- `reason`: Explain why these components are selected, considering the initial plan and how similar historical experiments inform the refinement.",
             f"- `module`: An **array** of module names (1-3 elements). Each element **MUST be one of**: {', '.join([repr(m) for m in PLANNING_ALLOWED_MODULES])}",
             "- `plan`: An object where:",
             "    * Keys **MUST be exactly the same** as module names in the `module` array",
@@ -352,7 +232,7 @@ def _build_refine_user_prompt(
             "- Consider the task requirements, current code state, and execution results (provided in assistant message)",
             "",
             "**Requirements:**",
-            f"- `reason`: Explain why these components are selected based on the initial plan.",
+            "- `reason`: Explain why these components are selected based on the initial plan.",
             f"- `module`: An **array** of module names (1-3 elements). Each element **MUST be one of**: {', '.join([repr(m) for m in PLANNING_ALLOWED_MODULES])}",
             "- `plan`: An object where:",
             "    * Keys **MUST be exactly the same** as module names in the `module` array",

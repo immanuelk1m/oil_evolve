@@ -3,10 +3,13 @@ Python interpreter for executing code snippets via subprocess.
 - Executes code in a separate Python process (avoids CUDA/fork issues).
 - Captures stdout/stderr, exceptions and stack traces, execution time limit.
 - Supports multiple parallel slots (max_parallel_run) with CPU pinning.
+- Each candidate runs in its own process group, so a timeout also stops the worker/GPU processes it started.
+- The candidate writes its submission to $HARF_OUT_SUBMISSION (harf_runtime.finish), set per node here.
 """
 
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -22,6 +25,25 @@ from dataclasses_json import DataClassJsonMixin
 
 logger = logging.getLogger("MLEvolve")
 
+_TRACEBACK_FRAME = re.compile(r'File "([^"]+)", line (\d+)(?:, in (.+))?')
+
+
+def _kill(proc: subprocess.Popen, first_signal: int = signal.SIGTERM, grace: float = 2.0) -> None:
+    """Signal the candidate's whole process group (its CPU workers and GPU processes too), then SIGKILL it."""
+    try:
+        os.killpg(proc.pid, first_signal)
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+    except ProcessLookupError:
+        pass
+
+
+def submission_file(workspace_dir: Path | str, node_id) -> Path:
+    """Where a node's submission lives (written by the candidate, read by the result parser)."""
+    return Path(workspace_dir) / "submission" / f"submission_{node_id}.csv"
+
 @dataclass
 class ExecutionResult(DataClassJsonMixin):
     """
@@ -35,6 +57,21 @@ class ExecutionResult(DataClassJsonMixin):
     exc_info: dict | None = None
     exc_stack: list[tuple] | None = None
 
+
+def syntax_error_result(code: str) -> ExecutionResult | None:
+    """ExecutionResult describing a compile error in `code` (as Python would report it), else None."""
+    try:
+        compile(code, "runfile.py", "exec")
+    except (SyntaxError, ValueError) as exc:  # ValueError: source contains null bytes
+        tb = "".join(traceback.format_exception_only(type(exc), exc))
+        return ExecutionResult(
+            term_out=[f"Traceback (most recent call last):\n{tb}"],
+            exec_time=0.0,
+            exc_type=type(exc).__name__,
+            exc_info={"msg": str(exc), "lineno": getattr(exc, "lineno", None)},
+            exc_stack=[],
+        )
+    return None
 
 
 class Interpreter:
@@ -55,7 +92,7 @@ class Interpreter:
             timeout: timeout per code execution (seconds)
             agent_file_name: base name for runfile (actual names are runfile_0.py, ...)
             max_parallel_run: max concurrent execution slots
-            cfg: config (start_cpu_id, cpu_number, agent.search.parallel_search_num)
+            cfg: config (cpu_number, agent.search.parallel_search_num)
         """
         self.working_dir = Path(working_dir).resolve()
         assert self.working_dir.exists(), f"Working directory {self.working_dir} does not exist"
@@ -66,7 +103,6 @@ class Interpreter:
         self.agent_file_name = [f"runfile_{i}.py" for i in range(self.max_parallel_run)]
         self.current_parallel_run = 0
         self.status_map = [0] * self.max_parallel_run
-        self.start_cpu_id = int(cfg.start_cpu_id) if cfg else 0
         self.cpu_number = int(cfg.cpu_number) if cfg else 1
         if self.cpu_number < self.max_parallel_run:
             raise ValueError(
@@ -85,90 +121,25 @@ class Interpreter:
         for slot_id, proc in procs:
             try:
                 if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                        proc.wait()
+                    _kill(proc)
             except Exception as e:
                 logger.warning(f"Error terminating subprocess slot {slot_id}: {e}")
 
-    def check_current_status(self):
-        """Check current parallel run number."""
-        return self.current_parallel_run < self.max_parallel_run
-
-    def isolate_submission_path(self, code: str, _id) -> str:
-        """Per-process submission filename to avoid write conflicts."""
-        target = f"submission_{_id}.csv"
-
-        code = code.replace("submission/submission.csv", f"submission/{target}")
-        code = code.replace("/submission.csv", f"/{target}")
-
-        for quote in ("'", '"'):
-            code = code.replace(
-                f"to_csv({quote}submission.csv",
-                f"to_csv({quote}submission/{target}",
-            )
-
-        for quote in ("'", '"'):
-            code = code.replace(f"{quote}submission.csv{quote}", f"{quote}{target}{quote}")
-
-        return code
-    
-    def isolate_model_path(self, code, _id):
-        """Replace generic model filenames in code to avoid multi-process conflicts."""
-        if '.pth' not in code and '.bin' not in code and '.pt' not in code:
-            return code
-
-        modified_code = code
-
-        generic_model_names = [
-            "best_model.pth",
-            "best_model.bin",
-            "best_model.pt",
-            "model_best.pth",
-            "model_best.bin",
-            "model_best.pt",
-            "model.pth",
-            "model.pt",
-            "model.bin",
-            "checkpoint.pth",
-            "checkpoint.pt",
-            "checkpoint.bin",
-        ]
-
-        generic_model_names.sort(key=len, reverse=True)
-
-        for filename in generic_model_names:
-            if filename not in modified_code:
-                continue
-
-            name, ext = filename.rsplit('.', 1)
-            new_filename = f"{name}_{_id}.{ext}"
-
-            modified_code = modified_code.replace(f"/{filename}", f"/{new_filename}")
-            modified_code = modified_code.replace(f'"{filename}"', f'"{new_filename}"')
-            modified_code = modified_code.replace(f"'{filename}'", f"'{new_filename}'")
-
-        return modified_code
-    
-    def cleanup_session(self, process_id: int = -1) -> None:
-        """Clean up resources for the given process slot."""
-        pass
-
-    def run(self, code: str, id, reset_session=True, working_dir: str | None = None):
+    def run(self, code: str, id, working_dir: str | None = None):
         """
         Execute the provided Python command in a subprocess and return its output.
 
         Parameters:
             code: Python code to execute.
-            reset_session: Reserved for future use.
             working_dir: Optional per-run working directory.
 
         Returns:
             ExecutionResult: output, exec_time, exc_type, exc_info, exc_stack.
         """
+        compile_result = syntax_error_result(code)
+        if compile_result is not None:
+            logger.warning("Node %s failed to compile (%s); subprocess skipped", id, compile_result.exc_type)
+            return compile_result
         return self._run_subprocess(code=code, id=id, working_dir=working_dir)
 
     def _run_subprocess(self, code: str, id, working_dir: str | None = None):
@@ -200,18 +171,12 @@ class Interpreter:
             cpu_number_per_session = max(1, int(self.cpu_number / self.max_parallel_run))
             avail_cpus = sorted(os.sched_getaffinity(0))
             start = process_id * cpu_number_per_session
-            cpu_set = set(avail_cpus[start:start + cpu_number_per_session])
-            if not cpu_set:
-                cpu_set = set(avail_cpus)
+            cpu_set = set(avail_cpus[start:start + cpu_number_per_session]) or set(avail_cpus)
             logger.info(f"has set process_id:{process_id} to use cpu: {cpu_set}")
-            pre_code = "import os\nos.sched_setaffinity(0, {cpu_set})\n".format(cpu_set=cpu_set)
 
-            code = self.isolate_submission_path(code=code, _id=id)
-            code = self.isolate_model_path(code=code, _id=id)
-            code = pre_code + code
-
-            # decide runfile location and cwd
             run_wd = Path(working_dir).resolve() if working_dir is not None else self.working_dir
+            child_env = {**os.environ, "PYTHONUNBUFFERED": "1",
+                         "HARF_OUT_SUBMISSION": str(submission_file(run_wd, id))}
             runfile_path = run_wd / self.agent_file_name[process_id]
             run_wd.mkdir(parents=True, exist_ok=True)
             with open(runfile_path, "w") as f:
@@ -225,12 +190,15 @@ class Interpreter:
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
-                env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                env=child_env,
+                start_new_session=True,
             )
+            # pinned before the interpreter finishes starting, so every thread and process it creates inherits it
+            # (the solution text stays untouched: no prepended code, `from __future__` keeps working)
+            os.sched_setaffinity(proc.pid, cpu_set)
             with self._procs_lock:
                 self._active_procs[process_id] = proc
 
-            child_in_overtime = False
             exc_type = None
             exc_info = {}
             exc_stack = []
@@ -269,36 +237,10 @@ class Interpreter:
                                 break
                         
                         stderr_lines = stderr_text.splitlines()
-                        for line in stderr_lines:
-                            if 'File "' in line and 'line' in line:
-                                try:
-                                    file_start = line.find('File "') + 6
-                                    file_end = line.find('"', file_start)
-                                    if file_end > file_start:
-                                        filename = line[file_start:file_end]
-                                        line_start = line.find('line ') + 5
-                                        line_end = line.find(',', line_start)
-                                        if line_end == -1:
-                                            line_end = line.find('\n', line_start)
-                                        if line_end == -1:
-                                            line_end = len(line)
-                                        line_num_str = line[line_start:line_end].strip()
-                                        if line_num_str.isdigit():
-                                            line_num = int(line_num_str)
-                                            func_name = ""
-                                            if 'in ' in line:
-                                                func_start = line.find('in ') + 3
-                                                func_end = line.find('\n', func_start)
-                                                if func_end == -1:
-                                                    func_end = len(line)
-                                                func_name = line[func_start:func_end].strip()
-                                            
-                                            filename_short = filename.replace(str(self.working_dir / self.agent_file_name[process_id]), self.agent_file_name[process_id])
-                                            filename_short = os.path.basename(filename_short)
-                                            exc_stack.append((filename_short, line_num, func_name, ""))
-                                except Exception:
-                                    pass
-                        
+                        for frame in _TRACEBACK_FRAME.finditer(stderr_text):
+                            filename, line_num, func_name = frame.groups()
+                            exc_stack.append((os.path.basename(filename), int(line_num), (func_name or "").strip(), ""))
+
                         for line in reversed(stderr_lines):
                             line = line.strip()
                             if line and not line.startswith("File") and not line.startswith("Traceback"):
@@ -308,14 +250,9 @@ class Interpreter:
                                         exc_info["message"] = parts[1].strip()
                                     break
             except subprocess.TimeoutExpired:
-                logger.warning("Subprocess timeout, sending SIGINT...")
-                try:
-                    proc.send_signal(signal.SIGINT)
-                    stdout, stderr = proc.communicate(timeout=2)
-                except subprocess.TimeoutExpired:
-                    logger.warning("Subprocess failed to terminate after SIGINT, killing...")
-                    proc.kill()
-                    stdout, stderr = proc.communicate()
+                logger.warning("Subprocess timeout, sending SIGINT to its process group...")
+                _kill(proc, signal.SIGINT)
+                stdout, stderr = proc.communicate()
                 
                 exec_time = time.time() - start_time
                 exc_type = "TimeoutError"
@@ -364,13 +301,8 @@ class Interpreter:
                 try:
                     if proc.poll() is None:
                         logger.warning(f"Subprocess {process_id} still running, terminating...")
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=2)
-                        except subprocess.TimeoutExpired:
-                            logger.warning(f"Subprocess {process_id} failed to terminate, killing...")
-                            proc.kill()
-                            proc.wait()
+                    # the candidate may have exited while its worker/GPU processes linger: clear the group
+                    _kill(proc)
                 except Exception as e:
                     logger.warning(f"Error cleaning up subprocess {process_id}: {e}")
             

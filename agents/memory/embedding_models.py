@@ -1,125 +1,75 @@
-"""
-Embedding Models Module
+"""Local-only embedding model for MLEvolve Global Memory (zero remote API code)."""
 
-Provides unified interface for different embedding model types:
-- Local: sentence-transformers models
-- OpenAI: OpenAI embedding API
-- Azure: Azure OpenAI embedding API
-- Custom: User-defined embedding services
-"""
+from __future__ import annotations
 
-# Disable TensorFlow backend before any imports
+import hashlib
+import logging
 import os
-os.environ['USE_TF'] = '0'
-os.environ['USE_TORCH'] = '1'
+from typing import List, Optional
+
+os.environ["USE_TF"] = "0"
+os.environ["USE_TORCH"] = "1"
 
 import numpy as np
-from typing import List, Literal, Optional
+
+logger = logging.getLogger("MLEvolve")
+
+
+class _HashEmbeddingFallback:
+    """Deterministic zero-dependency local hashing embedder if SentenceTransformer is unavailable."""
+
+    def __init__(self, dimension: int = 384):
+        self.dimension = dimension
+
+    def encode(self, texts: List[str], show_progress_bar: bool = False) -> np.ndarray:
+        del show_progress_bar
+        out = np.zeros((len(texts), self.dimension), dtype=np.float32)
+        for i, text in enumerate(texts):
+            for tok in (text or "").lower().split():
+                h = int(hashlib.blake2b(tok.encode("utf-8"), digest_size=8).hexdigest(), 16)
+                idx = h % self.dimension
+                sign = 1.0 if ((h >> 1) & 1) == 0 else -1.0
+                out[i, idx] += sign
+            norm = float(np.linalg.norm(out[i]))
+            if norm > 0:
+                out[i] /= norm
+        return out
 
 
 class EmbeddingModel:
-    """
-    Unified embedding model supporting both local and remote APIs
-
-    Supported types:
-    - local: sentence-transformers models
-    - openai: OpenAI embedding API
-    - azure: Azure OpenAI embedding API
-    - custom: Custom API endpoint
-    """
+    """Strictly local embedding model (SentenceTransformer with local hash fallback)."""
 
     def __init__(
         self,
-        model_type: Literal["local", "openai", "azure", "custom"] = "local",
-        model_name: str = "",
-        api_key: Optional[str] = None,
-        base_url: Optional[str] = None,
+        model_type: str = "local",
+        model_name: str = "BAAI/bge-base-en-v1.5",
         dimension: Optional[int] = None,
         device: Optional[str] = None,
-        **kwargs
+        **kwargs,
     ):
-        """
-        Initialize embedding model
-
-        Args:
-            model_type: Type of model (local/openai/azure/custom)
-            model_name: Model name or identifier
-            api_key: API key for remote models
-            base_url: Base URL for API endpoints
-            dimension: Embedding dimension (auto-detected for local models)
-            device: Device to use for local models ("cpu" or "cuda")
-            **kwargs: Additional model-specific parameters
-        """
-        self.model_type = model_type
+        del kwargs
+        if model_type != "local":
+            raise ValueError(f"Only local embedding models are allowed; got model_type={model_type!r}")
+        self.model_type = "local"
         self.model_name = model_name
-        self.api_key = api_key
-        self.base_url = base_url
         self.device = device or "cpu"
-        self.kwargs = kwargs
 
-        if model_type == "local":
+        try:
             from sentence_transformers import SentenceTransformer
-            self.model = SentenceTransformer(model_name)
-            if hasattr(self.model, 'to'):
-                self.model = self.model.to(self.device)
-            self.dimension = self.model.get_sentence_embedding_dimension()
-        elif model_type == "openai":
-            import openai
-            self.client = openai.OpenAI(api_key=api_key, base_url=base_url)
-            # OpenAI text-embedding-3-small: 1536, text-embedding-ada-002: 1536
-            self.dimension = dimension or 1536
-        elif model_type == "azure":
-            import openai
-            self.client = openai.AzureOpenAI(
-                api_key=api_key,
-                api_version=kwargs.get("api_version", "2023-05-15"),
-                azure_endpoint=base_url
+
+            self.model = SentenceTransformer(model_name, device=self.device)
+            self.dimension = int(self.model.get_sentence_embedding_dimension())
+            self._fallback = False
+        except Exception as exc:
+            logger.warning(
+                "Local SentenceTransformer(%s) unavailable (%s); using deterministic local hash embedder.",
+                model_name,
+                exc,
             )
-            self.dimension = dimension or 1536
-        elif model_type == "custom":
-            # Custom API - user needs to implement their own logic
-            self.dimension = dimension
-            if not dimension:
-                raise ValueError("dimension must be specified for custom model type")
-        else:
-            raise ValueError(f"Unsupported model_type: {model_type}")
+            self.model = _HashEmbeddingFallback(dimension=dimension or 384)
+            self.dimension = self.model.dimension
+            self._fallback = True
 
     def encode(self, texts: List[str], show_progress_bar: bool = False) -> np.ndarray:
-        """
-        Encode texts to embeddings
-
-        Args:
-            texts: List of text strings
-            show_progress_bar: Show progress bar (only for local models)
-
-        Returns:
-            embeddings: numpy array of shape (len(texts), dimension)
-        """
-        if self.model_type == "local":
-            embeddings = self.model.encode(texts, show_progress_bar=show_progress_bar)
-            return np.array(embeddings, dtype=np.float32)
-
-        elif self.model_type == "openai":
-            response = self.client.embeddings.create(
-                model=self.model_name,
-                input=texts
-            )
-            embeddings = [item.embedding for item in response.data]
-            return np.array(embeddings, dtype=np.float32)
-
-        elif self.model_type == "azure":
-            response = self.client.embeddings.create(
-                model=self.model_name,
-                input=texts
-            )
-            embeddings = [item.embedding for item in response.data]
-            return np.array(embeddings, dtype=np.float32)
-
-        elif self.model_type == "custom":
-            # Placeholder for custom implementation
-            raise NotImplementedError(
-                "Custom embedding model requires user implementation. "
-                "Please subclass EmbeddingModel and override the encode method."
-            )
-
-        return np.array([])
+        embeddings = self.model.encode(texts, show_progress_bar=show_progress_bar)
+        return np.asarray(embeddings, dtype=np.float32)

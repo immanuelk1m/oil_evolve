@@ -17,4 +17,4 @@ from .apply import (  # noqa: F401
     apply_diff_with_retry,
     format_planning_result_for_plan,
 )
-from .diff_generate import diff_generate_and_apply  # noqa: F401
+from .diff_generate import diff_from_plan, diff_generate_and_apply  # noqa: F401

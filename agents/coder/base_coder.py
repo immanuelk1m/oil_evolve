@@ -16,17 +16,6 @@ from utils.response import extract_code, extract_text_up_to_code
 logger = logging.getLogger("MLEvolve")
 
 
-# ============ Response format prompt (rewrite mode specific) ============
-
-RESPONSE_FORMAT = {
-    "Response format": (
-        "Your response should be a brief outline/sketch of your proposed solution in natural language, "
-        "followed by a single markdown code block (wrapped in ```) which implements this solution and prints out the evaluation metric. "
-        "There should be no additional headings or text in your response. Just natural language text followed by a newline and then the markdown code block. "
-    )
-}
-
-
 DIFF_REWRITE_NOTE = (
     "The previous patch did not produce usable changed code for the parent solution. "
     "Return the complete runnable script with the intended changes applied, and preserve unrelated code."
@@ -40,6 +29,7 @@ def plan_and_code_query(
     *,
     parent_code: str | None = None,
     retry_note: str = "",
+    role: str = "coder",
 ) -> Tuple[str, str]:
     """Generate plan + code; raise if code extraction exhausts its retries."""
     completion_text = None
@@ -52,8 +42,8 @@ def plan_and_code_query(
                 request_prompt = f"{prompt}\n\n{retry_note}"
         completion_text = generate(
             prompt=request_prompt,
-            temperature=agent_instance.acfg.code.temp,
             cfg=agent_instance.cfg,
+            role=role,
         )
         code = extract_code(completion_text)
         nl_text = extract_text_up_to_code(completion_text)

@@ -8,12 +8,12 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional
+from typing import Literal, Optional
 
 from dataclasses_json import DataClassJsonMixin
 from engine.executor import ExecutionResult
 from config import SearchConfig
-from utils.metric import MetricValue
+from utils.metric import MetricValue, gain
 from utils.response import trim_long_string
 
 logger = logging.getLogger("MLEvolve")
@@ -48,6 +48,12 @@ class SearchNode(DataClassJsonMixin):
     metric: MetricValue = field(default=None, kw_only=True)  # type: ignore
     is_buggy: bool = field(default=None, kw_only=True)  # type: ignore
     is_valid: bool = field(default=None, kw_only=True)  # type: ignore
+    feasible: bool = field(default=False, kw_only=True)
+    raw_mae: float | None = field(default=None, kw_only=True)
+    search_score: float | None = field(default=None, kw_only=True)
+    pred_hash: str | None = field(default=None, kw_only=True)
+    code_hash: str | None = field(default=None, kw_only=True)
+    is_duplicate: bool = field(default=False, kw_only=True)
 
     # ---- search / MCTS ----
     stage: Literal["root", "improve", "debug", "draft", "fusion_draft", "evolution", "fusion"]
@@ -102,10 +108,6 @@ class SearchNode(DataClassJsonMixin):
     def term_out(self) -> str:
         return trim_long_string("".join(self._term_out))
 
-    @property
-    def is_leaf(self) -> bool:
-        return not self.children
-
     def __eq__(self, other):
         return isinstance(other, SearchNode) and self.id == other.id
 
@@ -120,16 +122,6 @@ class SearchNode(DataClassJsonMixin):
 
     # ---- search methods ----
 
-    
-    def update_beta(self, success: bool):
-        if success: 
-            self.alpha += 1
-        else:
-            self.beta += 1
-            
-    def p_mean(self):
-        return self.alpha / (self.alpha + self.beta)
-    
     
     def uct_value(self, exploration_constant: float = 1.414) -> float:
         """
@@ -190,10 +182,6 @@ class SearchNode(DataClassJsonMixin):
                 return True
         return False
 
-    @property
-    def num_children(self):
-        return len(self.children)
-
     def fetch_child_memory(self, include_code=False):
         """Build memory string from children for the model (include draft nodes; optionally include code diff)."""
         logger.info("fetch_child_memory")
@@ -233,23 +221,17 @@ class SearchNode(DataClassJsonMixin):
                 if code_diff:
                     summary_part += f"Code Changes:\n{code_diff}\n"
                 else:
-                    summary_part += f"Code Changes: (minimal or formatting changes only)\n"
+                    summary_part += "Code Changes: (minimal or formatting changes only)\n"
 
             if n.execution_skipped:
                 summary_part += f"Status: {n.analysis}\n"
             elif n.is_buggy is None:
-                summary_part += f"Status: Code generated, execution pending (will run in parallel with other drafts).\n"
+                summary_part += "Status: Code generated, execution pending (will run in parallel with other drafts).\n"
             elif n.is_buggy is True:
-                summary_part += f"Results: The implementation of this design has bugs.\n"
-                summary_part += f"Insight: Using a different approach may not result in the same bugs as the above approach.\n"
+                summary_part += "Results: The implementation of this design has bugs.\n"
+                summary_part += "Insight: Using a different approach may not result in the same bugs as the above approach.\n"
             else:
-                if n.analysis:
-                    summary_part += f"Results: {n.analysis}\n"
-                if n.metric and n.metric.value is not None:
-                    metric_display = self._format_metric_change(n)
-                    summary_part += f"Validation Metric: {metric_display}\n"
-                if hasattr(n, 'exec_time') and n.exec_time is not None:
-                    summary_part += f"Execution Time: {n.exec_time:.2f}s\n"
+                summary_part += self._success_lines(n)
 
             summary.append(summary_part)
 
@@ -275,43 +257,33 @@ class SearchNode(DataClassJsonMixin):
                     best_metric = max(values) if maximize else min(values)
                     stats_parts.append(f"{len(successful)} successful (best: {best_metric:.4f})")
                 else:
-                    stats_parts.append(f"0 successful (all failed or buggy)")
+                    stats_parts.append("0 successful (all failed or buggy)")
 
             stats = f"Summary: {total_attempts} total attempts - " + ", ".join(stats_parts)
             summary.insert(0, stats + "\n")
 
         return "\n-------------------------------\n".join(summary)
 
+    def _success_lines(self, n) -> str:
+        """Results / Validation Metric / Execution Time lines of a successful node."""
+        out = f"Results: {n.analysis}\n" if n.analysis else ""
+        if n.metric and n.metric.value is not None:
+            out += f"Validation Metric: {self._format_metric_change(n)}\n"
+        if n.exec_time is not None:
+            out += f"Execution Time: {n.exec_time:.2f}s\n"
+        return out
+
     def _format_metric_change(self, node) -> str:
         """Format metric change for display (respects maximize/minimize)."""
         if not node.metric or node.metric.value is None:
             return "N/A"
-
         current_val = node.metric.value
-
-        if (node.parent and
-            hasattr(node.parent, 'is_buggy') and
-            node.parent.is_buggy is False and
-            node.parent.metric and
-            node.parent.metric.value is not None):
-
-            parent_val = node.parent.metric.value
-            raw_change = current_val - parent_val
-
-            if hasattr(node.metric, 'maximize'):
-                if node.metric.maximize:
-                    improvement = raw_change
-                    direction = "↑" if improvement > 0 else "↓" if improvement < 0 else "→"
-                else:
-                    improvement = -raw_change
-                    direction = "↑" if improvement > 0 else "↓" if improvement < 0 else "→"
-            else:
-                improvement = raw_change
-                direction = "↑" if improvement > 0 else "↓" if improvement < 0 else "→"
-
-            return f"{parent_val:.4f} → {current_val:.4f} ({improvement:+.4f} {direction})"
-        else:
-            return f"{current_val:.4f}"
+        parent = node.parent
+        if parent and parent.is_buggy is False and parent.metric and parent.metric.value is not None:
+            improvement = gain(current_val, parent.metric.value, node.metric.maximize)
+            direction = "↑" if improvement > 0 else "↓" if improvement < 0 else "→"
+            return f"{parent.metric.value:.4f} → {current_val:.4f} ({improvement:+.4f} {direction})"
+        return f"{current_val:.4f}"
 
     def _compute_code_diff(self, parent_code: str, child_code: str, context_lines: int = 3) -> str:
         """Compute formatted diff between parent and child code."""
@@ -349,20 +321,6 @@ class SearchNode(DataClassJsonMixin):
 
         return '\n'.join(formatted_diff) if formatted_diff else ""
 
-    def fetch_parent_memory(self, include_code=False):
-        logger.info("fetch_parent_memory")
-        summary = []
-        if self.parent is not None and self.parent.is_buggy is not None and self.parent.is_buggy is False:
-            summary_part = f"Design: {self.parent.plan}\n"
-            if include_code:
-                summary_part += f"Code: {self.parent.code}\n"
-            summary_part += f"Results: {self.parent.analysis}\n"
-            summary_part += f"Validation Metric: {self.parent.metric.value}\n"
-            if hasattr(self.parent, 'exec_time') and self.parent.exec_time is not None:
-                summary_part += f"Execution Time: {self.parent.exec_time:.2f}s\n"
-            summary.append(summary_part)
-        return "\n-------------------------------\n".join(summary)
-    
     def add_expected_child_count(self):
         with self.child_count_lock:
             self.expected_child_count += 1
@@ -385,7 +343,7 @@ class SearchNode(DataClassJsonMixin):
     
     def generate_node_trajectory(self, need_code=False) -> str:
         """Return formatted trajectory string for this node."""
-        summary_part = f""
+        summary_part = ""
         if hasattr(self, 'branch_id') and self.branch_id:
             summary_part += f"Branch ID: {self.branch_id}\n"
 
@@ -399,53 +357,30 @@ class SearchNode(DataClassJsonMixin):
         if self.execution_skipped:
             summary_part += f"Status: {self.analysis}\n"
         elif self.is_buggy is True:
-            summary_part += f"Results: The implementation of this design has bugs.\n"
+            summary_part += "Results: The implementation of this design has bugs.\n"
             if self.analysis:
                 summary_part += f"Analysis: {self.analysis}\n"
         elif self.is_buggy is False:
-            if self.analysis:
-                summary_part += f"Results: {self.analysis}\n"
-            if self.metric and self.metric.value is not None:
-                metric_display = self._format_metric_change(self)
-                summary_part += f"Validation Metric: {metric_display}\n"
-            if hasattr(self, 'exec_time') and self.exec_time is not None:
-                summary_part += f"Execution Time: {self.exec_time:.2f}s\n"
-
+            summary_part += self._success_lines(self)
         else:
-            summary_part += f"Results: Step not yet executed.\n"
+            summary_part += "Results: Step not yet executed.\n"
             logger.warning(f"Node {self.id} is not executed.")
         
         return summary_part
     
-    def get_root_to_current_trajectory(self, max_steps: int = None, llm_summary_threshold: int = 5) -> str:
-        """Return formatted trajectory from root to this node (optionally limited to max_steps)."""
-        trajectory = self._get_trajectory_raw(max_steps)
-        return self._get_trajectory_full(trajectory)
-    
-    def _get_trajectory_raw(self, max_steps: int = None) -> List[str]:
-        """Collect raw trajectory steps from this node up to root."""
-        trajectory = []
+    def get_root_to_current_trajectory(self, max_steps: int = None) -> str:
+        """Formatted trajectory from the root to this node ("Step 1: ...", ...), optionally the last max_steps."""
+        steps = []
         current = self
         while current and current.parent:
-            step_trajectory = current.generate_node_trajectory()
-            trajectory.append(step_trajectory)
+            steps.append(current.generate_node_trajectory())
             current = current.parent
-            if max_steps and len(trajectory) >= max_steps:
+            if max_steps and len(steps) >= max_steps:
                 break
-        return list(reversed(trajectory))
-    
-    def _get_trajectory_full(self, trajectory: List[str]) -> str:
-        """Format trajectory as Step 1: ..., Step 2: ..."""
-        trajectory_parts = []
-        
-        for i, step_trajectory in enumerate(trajectory):
-            step_header = f"Step {i+1}:"
-            step_info = f"{step_header}\n{step_trajectory}"
-            trajectory_parts.append(step_info)
-        
-        return "\n-------------------------------\n".join(trajectory_parts)
-    
-    
+        return "\n-------------------------------\n".join(
+            f"Step {i}:\n{step}" for i, step in enumerate(reversed(steps), 1))
+
+
 # ---------------------------------------------------------------------------
 # Journal — ordered collection of SearchNodes forming the solution tree
 # ---------------------------------------------------------------------------
@@ -476,15 +411,29 @@ class Journal(DataClassJsonMixin):
         """Return a list of nodes that are not considered buggy by the agent."""
         return [n for n in self.nodes if not n.execution_skipped and not n.is_buggy]
 
+    @property
+    def feasible_nodes(self) -> list[SearchNode]:
+        """Return nodes that passed execution, architecture, leakage, AND all RMSE/Volatile guardrails."""
+        return [
+            n for n in self.good_nodes
+            if getattr(n, "feasible", False) and not getattr(n, "is_duplicate", False)
+            and n.metric is not None and n.metric.value is not None
+        ]
+
     def get_best_node(self, only_good=True) -> None | SearchNode:
-        """Return the best solution found so far (node with the highest validation metric)."""
+        """Return the best FEASIBLE solution found so far (never returns an infeasible guardrail-miss)."""
         if only_good:
-            nodes = self.good_nodes
+            nodes = self.feasible_nodes
             if not nodes:
                 return None
         else:
             nodes = self.nodes
         return max(nodes, key=lambda n: n.metric)
+
+
+def now_iso() -> str:
+    """Local timestamp stored on nodes (created_time / finish_time)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def get_path_to_node(journal: Journal, node_id: str) -> list[str]:

@@ -80,3 +80,22 @@ class WorstMetricValue(MetricValue):
     def __str__(self):
         return super().__str__()
     
+
+def agent_maximize(agent) -> bool:
+    """The task's optimisation direction; unknown counts as maximize (MLEvolve's historical default)."""
+    return agent.metric_maximize if agent.metric_maximize is not None else True
+
+
+def gain(new: float, ref: float, maximize: bool | None) -> float:
+    """How much better `new` is than `ref` (positive = better) in the metric's direction."""
+    return new - ref if maximize else ref - new
+
+
+def best_first(nodes, maximize: bool) -> list:
+    """Nodes sorted best metric first (stable); nodes without a metric value go last."""
+    missing = float("-inf") if maximize else float("inf")
+    return sorted(
+        nodes,
+        key=lambda n: n.metric.value if n.metric is not None and n.metric.value is not None else missing,
+        reverse=maximize,
+    )

@@ -2,11 +2,11 @@
 
 import logging
 import random
-import time
 from typing import List
 
 from engine.search_node import SearchNode
-from engine.conditions import should_trigger_branch_fusion
+from engine.conditions import get_step_progress, should_trigger_branch_fusion
+from utils.metric import agent_maximize, best_first
 logger = logging.getLogger("MLEvolve")
 
 
@@ -91,17 +91,17 @@ def select(agent, node: SearchNode) -> SearchNode | None:
     return None
 
 
-def get_exploration_weight(time_elapsed: float, total_time: float,
+def get_exploration_weight(progress: float, total: float = 1.0,
                            switch_start: float = 0.5,
                            switch_end: float = 0.7,
                            min_weight: float = 0.2) -> float:
     """Exploration weight: 1.0 until switch_start, linear decay to min_weight by switch_end."""
-    time_progress = time_elapsed / total_time
+    ratio = progress / max(1e-9, total)
 
-    if time_progress < switch_start:
+    if ratio < switch_start:
         return 1.0
-    elif time_progress < switch_end:
-        decay_progress = (time_progress - switch_start) / (switch_end - switch_start)
+    elif ratio < switch_end:
+        decay_progress = (ratio - switch_start) / (switch_end - switch_start)
         return 1.0 - (1.0 - min_weight) * decay_progress
     else:
         return min_weight
@@ -119,11 +119,7 @@ def get_top_k_nodes_global(agent, k: int, max_from_same_branch: int) -> List[dic
         logger.warning("No valid nodes found for Top-K selection")
         return []
 
-    maximize = agent.metric_maximize
-    all_nodes.sort(
-        key=lambda n: n.metric.value,
-        reverse=maximize
-    )
+    all_nodes = best_first(all_nodes, agent_maximize(agent))
 
     logger.info(f"Total valid nodes: {len(all_nodes)}, requesting Top-{k}")
 
@@ -179,19 +175,12 @@ def select_from_top_k_weighted(agent, top_k_nodes: List[dict]) -> SearchNode:
 
 
 def select_with_soft_switch(agent) -> SearchNode | None:
-    """Soft switch: exploration (UCT) vs exploitation (Top-K) by time progress."""
-    if agent.search_start_time is None:
-        logger.info("📊 Search not started yet, using standard UCT")
-        return select(agent, agent.virtual_root)
-
-    time_elapsed = time.time() - agent.search_start_time
-    total_time = agent.acfg.time_limit
-    time_progress = time_elapsed / total_time
-
+    """Soft switch: exploration (UCT) vs exploitation (Top-K) by step progress."""
+    step_progress = get_step_progress(agent)
     scfg = agent.scfg
 
     exploration_weight = get_exploration_weight(
-        time_elapsed, total_time,
+        step_progress, 1.0,
         switch_start=scfg.explore_switch_start,
         switch_end=scfg.explore_switch_end,
         min_weight=scfg.min_exploration_weight,
@@ -200,7 +189,7 @@ def select_with_soft_switch(agent) -> SearchNode | None:
     if random.random() < exploration_weight:
         mode = "uct"
         logger.info(f"📊 Exploration mode (weight={exploration_weight:.2%}, "
-                   f"time={time_progress:.1%})")
+                   f"step_progress={step_progress:.1%})")
         selected = select(agent, agent.virtual_root)
         if selected is None and scfg.min_exploration_weight < 1.0:
             mode = "topk_fallback"
@@ -209,10 +198,10 @@ def select_with_soft_switch(agent) -> SearchNode | None:
         mode = "topk"
         selected = None
         logger.info(f"🎯 Exploitation mode (weight={1-exploration_weight:.2%}, "
-                   f"time={time_progress:.1%})")
+                   f"step_progress={step_progress:.1%})")
 
     if mode in ("topk", "topk_fallback"):
-        if time_progress < scfg.explore_switch_end:
+        if step_progress < scfg.explore_switch_end:
             k = scfg.topk_early_k
             max_from_same_branch = scfg.topk_early_max_per_branch
             phase = f"early-mid (<{scfg.explore_switch_end:.0%})"

@@ -1,7 +1,6 @@
 import logging
 import math
 import re
-import time
 from typing import cast
 
 from llm import FunctionSpec, compile_prompt_to_md, query
@@ -9,9 +8,13 @@ from engine.search_node import SearchNode
 from engine.executor import ExecutionResult
 from utils.metric import MetricValue, WorstMetricValue
 from utils.response import wrap_code
-from engine.validation import call_validate, _validate_submission_with_retry, validate_submission_content_quality
+from engine.validation import (
+    format_harf_metrics_summary,
+    validate_harf_submission,
+)
 from agents import data_leakage_agent
 from agents.triggers import should_check_data_leakage
+from engine.executor import submission_file
 
 logger = logging.getLogger("MLEvolve")
 
@@ -63,55 +66,33 @@ def determine_metric_direction(agent, task_desc=None) -> None:
     If the direction cannot be determined from the task, omit lower_is_better.
     """
 
-    max_retries = 3
-    for attempt in range(1, max_retries + 1):
+    for attempt in range(1, 4):  # retries invalid answers; llm.query already retried failed calls
+        logger.info(f"Attempt {attempt}/3 to determine metric direction...")
         try:
-            if attempt == 1:
-                logger.info(f"Attempt {attempt}/{max_retries} to determine metric direction...")
-            else:
-                logger.info(f"Retry attempt {attempt}/{max_retries} to determine metric direction...")
-            response = cast(
-                dict,
-                query(
-                    system_message=prompt,
-                    user_message=None,
-                    func_spec=metric_direction_func_spec,
-                    model=agent.acfg.feedback.model,
-                    stage="feedback",
-                    temperature=agent.acfg.feedback.temp,
-                    cfg=agent.cfg
-                ),
-            )
-
-            lower_is_better = response.get("lower_is_better")
-            if lower_is_better is None:
-                logger.warning("Task description did not establish metric direction")
-                return
-            if type(lower_is_better) is not bool:
-                raise ValueError("Metric direction must be a JSON boolean")
-            agent.metric_maximize = not lower_is_better
-            reasoning = response.get("reasoning", "")
-            agent.metric_maximize_reasoning = reasoning
-
-            logger.info("=" * 80)
-            logger.info("Pre-determination completed successfully:")
-            logger.info(f"  - lower_is_better = {lower_is_better}")
-            logger.info(f"  - maximize = {agent.metric_maximize}")
-            logger.info(f"  - Reasoning: {reasoning}")
-            logger.info("=" * 80)
-            logger.info(f"All subsequent nodes MUST use maximize={agent.metric_maximize}, otherwise they will be marked as buggy")
-            logger.info("=" * 80)
-            return
-
+            response = cast(dict, query(
+                system_message=prompt,
+                user_message=None,
+                func_spec=metric_direction_func_spec,
+                role="result_parse",
+                cfg=agent.cfg,
+            ))
         except Exception as e:
-            logger.warning(f"Attempt {attempt}/{max_retries} failed: {e}")
-            if attempt < max_retries:
-                logger.info("Retrying in a moment...")
-                time.sleep(1)
-            else:
-                logger.error("=" * 80)
-                logger.error(f"All {max_retries} attempts failed. Last error: {e}")
-                logger.warning("Metric direction remains unset until a validated execution review provides it")
+            logger.warning(f"Metric direction query failed: {e}")
+            break
+        lower_is_better = response.get("lower_is_better")
+        if lower_is_better is None:
+            logger.warning("Task description did not establish metric direction")
+            return
+        if type(lower_is_better) is not bool:
+            logger.warning(f"Metric direction must be a JSON boolean, got {lower_is_better!r}")
+            continue
+        agent.metric_maximize = not lower_is_better
+        agent.metric_maximize_reasoning = response.get("reasoning", "")
+        logger.info(f"Metric direction: lower_is_better={lower_is_better} (maximize={agent.metric_maximize}). "
+                    f"Reasoning: {agent.metric_maximize_reasoning}")
+        logger.info(f"All subsequent nodes MUST use maximize={agent.metric_maximize}, otherwise they will be marked as buggy")
+        return
+    logger.warning("Metric direction remains unset until a validated execution review provides it")
 
 
 def get_review_func_spec(use_memory: bool) -> FunctionSpec:
@@ -174,16 +155,7 @@ def _build_introduction(agent) -> str:
 
 
 def _check_submission_file(agent, node: SearchNode) -> bool:
-    correct_path = agent.cfg.workspace_dir / "submission" / f"submission_{node.id}.csv"
-
-    if not correct_path.exists():
-        wrong_path = agent.cfg.workspace_dir / f"submission_{node.id}.csv"
-        if wrong_path.exists():
-            correct_path.parent.mkdir(parents=True, exist_ok=True)
-            wrong_path.rename(correct_path)
-            logger.warning(f" {wrong_path} are moved to {correct_path}")
-
-    return correct_path.exists()
+    return submission_file(agent.cfg.workspace_dir, node.id).exists()
 
 
 def _save_code_summary(agent, node: SearchNode, response: dict):
@@ -215,93 +187,55 @@ def _determine_buggy(node: SearchNode, response: dict, has_csv_submission: bool)
         logger.warning(f"Node {node.id} marked as buggy: {'; '.join(failure_reasons)}")
 
 
-def _validate_format_with_retry(agent, node: SearchNode):
-    exp_id = agent.cfg.exp_name.split("_")[2]
-    submission_path = agent.cfg.workspace_dir / "submission" / f"submission_{node.id}.csv"
+def _validate_format_with_retry(agent, node: SearchNode, reported_score: float | None = None):
+    """Run local deterministic HARF validator separating execution_valid, feasible, and search_score."""
+    submission_path = submission_file(agent.cfg.workspace_dir, node.id)
+    data_dir = agent.cfg.workspace_dir / "input"
+    if not (data_dir / "df.csv").exists():
+        data_dir = agent.cfg.data_dir
 
-    status, res = _validate_submission_with_retry(
-        exp_id=exp_id,
+    val = validate_harf_submission(
         submission_path=submission_path,
-        cfg=agent.cfg,
-        max_attempts=2,
-        sample_path=None,
+        data_dir=data_dir,
+        reported_score=reported_score,
+        code=node.code,
+        enforce_guardrails=True,
     )
 
-    if status:
-        if not res['is_valid']:
-            logger.warning(f"[validate] node {node.id}: invalid after retry attempts.")
-            node.is_valid = False
-            node.is_buggy = True
-            node._term_out.append(f"\n{res['result']}")
-            node.analysis = f"FORMAT_ERROR: Execution succeeded but submission file failed format validation.\n\nDetails:\n{res['result']}"
-        else:
-            _check_content_quality(agent, node, submission_path)
-    else:
-        logger.error(f"An unexpected error occurred: {res}, skip this stage.")
-        logger.info(f"Node {node.id} format validation passed. Now checking content quality...")
-        content_valid, content_error = validate_submission_content_quality(
-                submission_path=submission_path,
-                sample_path=None,
-                constant_threshold=0.95,
-            )
+    if not val["execution_valid"]:
+        cat = val.get("error_category", "VALIDATION_ERROR")
+        err = val.get("error", "Unknown validation error")
+        logger.warning("[validate] node %s TECHNICAL FAIL (%s): %s", node.id, cat, err)
+        node.is_valid = False
+        node.is_buggy = True
+        node.feasible = False
+        node._term_out.append(f"\n[{cat}]\n{err}\n")
+        node.analysis = f"{cat}: {err}"
+        return None
 
-        if not content_valid:
-            _mark_content_quality_failure(node, content_error)
-        else:
-            logger.info(f"[validate] node {node.id}: valid")
-            node.is_valid = True
+    metrics = val["metrics"]
+    feasible = bool(val["feasible"])
+    search_score = float(val["search_score"])
+    pred_hash = val.get("pred_hash")
 
+    node.is_valid = True
+    node.feasible = feasible
+    node.raw_mae = float(metrics["mae_all"])
+    node.search_score = search_score
+    node.pred_hash = pred_hash
 
-def _validate_format_simple(agent, node: SearchNode):
-    exp_id = agent.cfg.exp_name.split("_")[2]
-    submission_path = agent.cfg.workspace_dir / "submission" / f"submission_{node.id}.csv"
-
-    status, res = call_validate(exp_id=exp_id, submission_path=submission_path)
-    if status:
-        if not res['is_valid']:
-            logger.warning(f"[validate] node {node.id}: invalid.")
-            node.is_valid = False
-            node.is_buggy = True
-            node._term_out.append(f"\n{res['result']}")
-            node.analysis = f"FORMAT_ERROR: Execution succeeded but submission file failed format validation.\n\nDetails:\n{res['result']}"
-        else:
-            _check_content_quality(agent, node, submission_path)
-    else:
-        logger.error(f"An unexpected error occurred: {res}, skip this stage.")
-
-
-def _check_content_quality(agent, node: SearchNode, submission_path):
-    logger.info(f"Node {node.id} format validation passed. Now checking content quality...")
-    content_valid, content_error = validate_submission_content_quality(
-            submission_path=submission_path,
-            sample_path=None,
-            constant_threshold=0.95,
-        )
-
-    if not content_valid:
-        _mark_content_quality_failure(node, content_error)
-    else:
-        logger.info(f"✅ Node {node.id} passed both format and content quality checks.")
-        node.is_valid = True
-
-
-def _mark_content_quality_failure(node: SearchNode, content_error):
-    logger.warning(f"Node {node.id} is marked as buggy due to content quality check failure.")
-    node.is_valid = False
-    node.is_buggy = True
-    error_message = (
-        "Submission format is correct, but content quality check FAILED:\n\n"
-        f"{content_error}\n\n"
-        "🚨 CRITICAL: All predictions must come from actual model inference.\n"
-        "You must:\n"
-        "1. Load each test sample\n"
-        "2. Preprocess it with the same transformations as training\n"
-        "3. Run model.predict() / model.forward() on the sample\n"
-        "4. Use the model's output as the prediction\n\n"
-        "Filling submissions with constants, placeholders, or dummy values is STRICTLY FORBIDDEN."
+    summary_block = format_harf_metrics_summary(
+        metrics,
+        complexity=val.get("complexity"),
+        feasible=feasible,
+        guardrail_messages=val.get("guardrail_messages"),
+        search_score=search_score,
     )
-    node._term_out.append(f"\n{error_message}")
-    node.analysis = f"CONTENT_QUALITY_ERROR: This previous solution runs without bugs and has correct format, but failed content quality check.\n\nDetails:\n{content_error}"
+    tag = "FEASIBLE PASS" if feasible else "NEAR-MISS (execution_valid=True, feasible=False)"
+    logger.info("[validate] node %s %s\n%s", node.id, tag, summary_block)
+    node._term_out.append(f"\n{summary_block}\n")
+    node.analysis = f"{node.analysis}\n\n{summary_block}"
+    return val
 
 
 def _validate_metric_direction(agent, node: SearchNode, response: dict):
@@ -325,7 +259,7 @@ def _validate_metric_direction(agent, node: SearchNode, response: dict):
         logger.error(f"METRIC DIRECTION MISMATCH for Node {node.id}!")
         logger.error(f"  - Returned lower_is_better = {response['lower_is_better']} (maximize={returned_maximize})")
         logger.error(f"  - Pre-determined maximize = {agent.metric_maximize}")
-        logger.error(f"  - Marking this node as BUGGY, will NOT update top candidates")
+        logger.error("  - Marking this node as BUGGY, will NOT update top candidates")
         logger.error("=" * 80)
         node.is_buggy = True
         node.metric = WorstMetricValue()
@@ -356,9 +290,12 @@ def _check_data_leakage(agent, node: SearchNode, response: dict):
     if leakage_result["has_leakage"] and leakage_result["confidence"] in ["high", "medium"]:
         logger.error(
             f"⚠️  Node {node.id} detected data leakage with {leakage_result['confidence']} confidence. "
-            f"Marking as buggy and resetting metric."
+            f"Quarantining node (is_buggy=True, feasible=False)."
         )
         node.is_buggy = True
+        node.is_valid = False
+        node.feasible = False
+        node.is_terminal = True
         node.metric = WorstMetricValue()
         node.analysis = (
             f"⚠️ DATA LEAKAGE DETECTED (Confidence: {leakage_result['confidence'].upper()})\n\n"
@@ -371,7 +308,7 @@ def _check_data_leakage(agent, node: SearchNode, response: dict):
             f"4. Verify data augmentation doesn't leak validation samples\n"
             f"5. Ensure proper temporal/group separation if applicable"
         )
-        logger.info(f"Updated node.analysis with leakage detection details for debugging")
+        logger.info("Updated node.analysis with leakage detection details for debugging")
     else:
         if leakage_result["has_leakage"]:
             logger.info(
@@ -391,6 +328,8 @@ def _save_to_global_memory(agent, node: SearchNode):
         except Exception as e:
             logger.warning(f"[AgentSearch] Failed to save node {node.id} to global memory: {e}")
 
+
+_COMPILE_ERRORS = ("SyntaxError", "IndentationError", "TabError")
 
 _FINAL_SCORE = re.compile(
     r"^\s*Final Validation Score\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*$",
@@ -443,43 +382,49 @@ def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
     }
 
     response = None
-    for _ in range(3):
+    if can_fallback:
+        # Clean exit + printed score + CSV: the deterministic HARF validator below recomputes
+        # MAE/guardrails from the CSV, so an LLM review adds nothing but latency.
+        logger.info("[parse] node %s: clean run, metrics delegated to HARF validator (LLM review skipped)", node.id)
+        response = {
+            "is_bug": False,
+            "summary": "Clean run; metrics computed by the deterministic HARF validator (LLM review skipped).",
+        }
+    elif node.exc_type in _COMPILE_ERRORS:
+        logger.info("[parse] node %s: %s, LLM review skipped", node.id, node.exc_type)
+        response = {
+            "is_bug": True,
+            "summary": f"Script failed to compile ({node.exc_type}):\n{node.term_out[-2000:]}",
+        }
+    for _ in range(0 if response else 3):  # retries invalid answers; llm.query already retried failed calls
+        logger.info("Agent is parsing execution results for node %s", node.id)
         try:
-            logger.info("Agent is parsing execution results for node %s", node.id)
             review = query(
                 system_message=prompt,
                 user_message=None,
                 func_spec=get_review_func_spec(getattr(agent.acfg, "use_global_memory", False)),
-                model=agent.acfg.feedback.model,
-                stage="feedback",
-                temperature=agent.acfg.feedback.temp,
+                role="result_parse",
                 cfg=agent.cfg,
             )
-            if not isinstance(review, dict) or _review_bool(review.get("is_bug")) is None:
-                raise ValueError("Execution review is missing a boolean is_bug")
-            response = {
-                **review,
-                "is_bug": _review_bool(review["is_bug"]),
-                "lower_is_better": _review_bool(review.get("lower_is_better")),
-            }
-            break
         except Exception as exc:
             logger.warning("[parse] review unavailable for node %s: %s", node.id, exc)
-            if can_fallback:
-                break
+            break
+        if not isinstance(review, dict) or _review_bool(review.get("is_bug")) is None:
+            logger.warning("[parse] review for node %s has no boolean is_bug, asking again", node.id)
+            continue
+        response = {
+            **review,
+            "is_bug": _review_bool(review["is_bug"]),
+            "lower_is_better": _review_bool(review.get("lower_is_better")),
+        }
+        break
 
     if response is None:
-        if not can_fallback:
-            logger.error("Execution result parsing failed for node %s", node.id)
-            node.is_buggy = True
-            node.metric = WorstMetricValue()
-            node.analysis = "Execution result parsing failed after multiple attempts."
-            return node
-        logger.info("[parse] node %s: using printed score and submission checks after review failure", node.id)
-        response = {
-            "is_bug": False,
-            "summary": "Execution review unavailable. Using the script's final validation score.",
-        }
+        logger.error("Execution result parsing failed for node %s", node.id)
+        node.is_buggy = True
+        node.metric = WorstMetricValue()
+        node.analysis = "Execution result parsing failed after multiple attempts."
+        return node
 
     reviewed_metric = _finite_metric(response.get("metric"))
     response["metric"] = final_score if final_score is not None else reviewed_metric
@@ -488,7 +433,27 @@ def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
     _determine_buggy(node, response, has_csv_submission)
 
     if not node.is_buggy:
-        _validate_format_with_retry(agent, node)
+        val_result = _validate_format_with_retry(agent, node, reported_score=response["metric"])
+        if val_result is not None:
+            # Check for duplicate predictions (e.g. reverting back to exact seed baseline)
+            pred_hash = val_result.get("pred_hash")
+            with agent.journal_lock:
+                seen_hashes = getattr(agent, "seen_pred_hashes", None)
+                if seen_hashes is None:
+                    seen_hashes = set()
+                    agent.seen_pred_hashes = seen_hashes
+                if pred_hash and pred_hash in seen_hashes:
+                    node.is_duplicate = True
+                    node.is_terminal = True
+                    logger.info(
+                        "[dedup] node %s produced identical predictions (pred_hash=%s) to a prior node — terminalized",
+                        node.id,
+                        pred_hash,
+                    )
+                elif pred_hash:
+                    seen_hashes.add(pred_hash)
+            # Search metric uses continuous penalized search_score (== raw Full MAE when feasible=True)
+            response["metric"] = float(val_result["search_score"])
 
     if node.is_buggy:
         node.metric = WorstMetricValue()
@@ -497,7 +462,15 @@ def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
         if not node.is_buggy:
             _check_data_leakage(agent, node, response)
 
-    status = "FAIL" if node.is_buggy else "PASS"
-    logger.info("[parse] node %s: %s | metric=%s", node.id, status, node.metric.value)
-    _save_to_global_memory(agent, node)
+    status = "FAIL" if node.is_buggy else ("FEASIBLE" if node.feasible else "NEAR-MISS")
+    logger.info(
+        "[parse] node %s: %s | search_score=%s | raw_mae=%s | dup=%s",
+        node.id,
+        status,
+        node.metric.value,
+        node.raw_mae,
+        node.is_duplicate,
+    )
+    if not node.is_duplicate:
+        _save_to_global_memory(agent, node)
     return node

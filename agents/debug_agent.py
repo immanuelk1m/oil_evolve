@@ -1,7 +1,7 @@
 import logging
 from typing import Any, List, Tuple
 
-from llm import compile_prompt_to_md, generate
+from llm import generate, is_provider_error
 from engine.search_node import SearchNode
 from agents.coder import plan_and_code_query
 from agents.coder.base_coder import DIFF_REWRITE_NOTE
@@ -12,9 +12,9 @@ from agents.prompts import (
     get_impl_guideline_from_agent,
 )
 
-from agents.coder.diff_coder import SearchReplacePatcher, DIFF_SYS_FORMAT
-from agents.planner import build_chat_prompt_for_model
-from agents.triggers import register_node
+from agents.coder.diff_coder import DIFF_SYS_FORMAT, apply_diff_with_retry
+from agents.prompts.assemble import instructions_md, opener, role_prompt
+from agents.common import make_child
 
 logger = logging.getLogger("MLEvolve")
 
@@ -137,163 +137,73 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
             except Exception as e:
                 logger.warning(f"[Debug] Failed to retrieve memory for debug: {e}")
         else:
-            logger.warning(f"[Debug] No current error found for debug")
+            logger.warning("[Debug] No current error found for debug")
     else:
-        logger.debug(f"[Debug] No global memory")
+        logger.debug("[Debug] No global memory")
 
     if debug_memory_guidance:
         prompt["Instructions"]["Historical Debug Experience"] = [debug_memory_guidance]
 
-    base_instructions = "\n# Instructions\n\n"
-    base_instructions += compile_prompt_to_md(prompt["Instructions"], 2)
+    base_instructions = instructions_md(prompt["Instructions"])
 
     def build_prompt_complete(instructions_with_format, use_full_code_requirement=False):
         current_introduction = introduction_base + (full_code_requirement if use_full_code_requirement else "")
         user_prompt = f"\n# Task description\n{prompt['Task description']}\n{instructions_with_format}"
-        assistant_prefix = f"Let me approach this systematically.\nFirst, I'll review the dataset:\n{agent.data_preview}\nThe code that needs fixing:\n{prompt['Previous (buggy) implementation']}\nThe error/issue encountered:\n{prompt['Execution output']}\nAnalyzing the root cause: {parent_node.analysis}\nI'll now fix this issue."
-        return build_chat_prompt_for_model(agent.acfg.code.model, current_introduction, user_prompt, assistant_prefix)
+        assistant_prefix = f"{opener(agent.data_preview, 'review')}\nThe code that needs fixing:\n{prompt['Previous (buggy) implementation']}\nThe error/issue encountered:\n{prompt['Execution output']}\nAnalyzing the root cause: {parent_node.analysis}\nI'll now fix this issue."
+        return role_prompt(agent, "debug", current_introduction, user_prompt, assistant_prefix)
 
     parent_node.add_expected_child_count()
 
     plan, code = None, None
     prompt_complete = None
-    max_diff_retries = 3
 
     if agent.acfg.use_diff_mode:
-        diff_instructions = base_instructions + f"\n\n🔴 **IMPORTANT**: There is a bug that MUST be fixed. "
-        diff_instructions += f"You MUST provide code modifications using SEARCH/REPLACE format. "
+        diff_instructions = base_instructions + "\n\n🔴 **IMPORTANT**: There is a bug that MUST be fixed. "
+        diff_instructions += "You MUST provide code modifications using SEARCH/REPLACE format. "
         diff_instructions += (
             "Do NOT return unchanged code. "
             "Keep each SEARCH snippet minimal (ONLY the lines to be replaced, plus tiny context if needed). "
             "Prefer multiple small SEARCH/REPLACE blocks instead of one large block.\n\n"
         )
         diff_instructions += f"Response format: {DIFF_SYS_FORMAT}"
+        last_prompt = [None]
 
-        current_code = parent_node.code
-        total_applied = 0
-        retry_note = ""
-        for retry_idx in range(max_diff_retries):
-            try:
-                logger.info(f"Attempting diff method (retry {retry_idx + 1}/{max_diff_retries}) for node {parent_node.id}")
-                try:
-                    prompt["Previous (buggy) implementation"] = current_code
-                except Exception:
-                    pass
-
-                diff_instructions_retry = diff_instructions
-                if retry_note:
-                    diff_instructions_retry += (
-                        "\n\n🔁 **RETRY NOTE (IMPORTANT)**:\n"
-                        f"{retry_note}\n"
-                        "Now output ONLY the remaining SEARCH/REPLACE blocks needed to finish. "
-                        "Do NOT repeat already-applied blocks. "
-                        "Keep SEARCH minimal and ensure every block is complete.\n"
-                    )
-
-                prompt_with_diff = build_prompt_complete(diff_instructions_retry)
-
-                response = generate(
-                    prompt=prompt_with_diff,
-                    temperature=agent.acfg.code.temp,
-                    cfg=agent.cfg
+        def ask_for_diff(current_code: str, retry_note: str) -> str:
+            # the assistant turn shows the code as patched so far; the retry note says what went wrong
+            prompt["Previous (buggy) implementation"] = current_code
+            instructions = diff_instructions
+            if retry_note:
+                instructions += (
+                    "\n\n🔁 **RETRY NOTE (IMPORTANT)**:\n"
+                    f"{retry_note}\n"
+                    "Now output ONLY the remaining SEARCH/REPLACE blocks needed to finish. "
+                    "Do NOT repeat already-applied blocks. "
+                    "Keep SEARCH minimal and ensure every block is complete.\n"
                 )
+            last_prompt[0] = build_prompt_complete(instructions)
+            return generate(prompt=last_prompt[0], cfg=agent.cfg, role="debug")
 
-                if response and ("<<<<<<< SEARCH" in response or "< SEARCH" in response or "<<<<<<<" in response):
-                    if "<<<<<<< SEARCH" in response:
-                        search_markers = response.count("<<<<<<< SEARCH")
-                        replace_markers = response.count(">>>>>>> REPLACE")
-                    elif "< SEARCH" in response:
-                        search_markers = response.count("< SEARCH")
-                        replace_markers = response.count("> REPLACE")
-                    else:
-                        search_markers = 1
-                        replace_markers = 0
-                    has_incomplete_block = search_markers > replace_markers
-
-                    patcher = SearchReplacePatcher()
-                    updated_code, count = patcher.apply_patch(response, current_code, strict=False)
-                    if count > 0 and updated_code and updated_code != current_code:
-                        current_code = updated_code
-                        total_applied += count
-
-                    if total_applied > 0 and current_code.strip() != parent_node.code.strip() and not has_incomplete_block:
-                        plan = extract_plan_from_diff_response(response).strip()
-                        if not plan:
-                            error_parts = []
-                            parent_error = getattr(parent_node, "exc_type", None)
-                            parent_analysis = getattr(parent_node, "analysis", None)
-                            if parent_error:
-                                error_parts.append(f"Parent error: {parent_error}")
-                            if parent_analysis:
-                                error_parts.append(f"Parent analysis: {parent_analysis}")
-                            if not error_parts:
-                                error_parts.append("I will debug the code to fix the bug.")
-                            plan = " | ".join(error_parts)
-
-                        code = current_code
-                        prompt_complete = prompt_with_diff
-                        logger.info(
-                            f"Successfully applied {total_applied} diff patch(es) for node {parent_node.id} "
-                            f"(last attempt applied={count}, retry {retry_idx + 1}/{max_diff_retries})"
-                        )
-                        break
-                    else:
-                        if has_incomplete_block and (count > 0 or total_applied > 0):
-                            retry_note = (
-                                "Your previous diff output appears truncated/incomplete (missing closing '>>>>>>> REPLACE'). "
-                                f"I have already applied {total_applied} patch(es) to the code. "
-                                "Please continue and provide ONLY the remaining patches."
-                            )
-                        elif count > 0 or (total_applied > 0 and current_code.strip() == parent_node.code.strip()):
-                            retry_note = (
-                                "Your previous SEARCH/REPLACE blocks left the parent code unchanged. "
-                                "Provide a patch whose REPLACE text actually fixes the reported error."
-                            )
-                        else:
-                            retry_note = (
-                                "Your previous diff did not apply cleanly to the current code. "
-                                "Please generate minimal SEARCH/REPLACE blocks that match the CURRENT code exactly."
-                            )
-                        logger.warning(
-                            f"Diff patch attempt {retry_idx + 1}/{max_diff_retries}: "
-                            f"count={count}, total_applied={total_applied}, "
-                            f"code_changed={current_code != parent_node.code if current_code else False}, "
-                            f"search_markers={search_markers}, replace_markers={replace_markers}, "
-                            f"has_incomplete_block={has_incomplete_block}"
-                        )
-                        if retry_idx < max_diff_retries - 1:
-                            logger.info(f"Retrying diff method...")
-                        else:
-                            logger.warning(f"All {max_diff_retries} diff attempts failed, will fallback to full rewrite")
-                else:
-                    logger.warning(
-                        f"Diff attempt {retry_idx + 1}/{max_diff_retries}: "
-                        f"Response does not contain SEARCH/REPLACE format"
-                    )
-                    retry_note = (
-                        "Your previous output did not contain valid SEARCH/REPLACE blocks. "
-                        "Output ONLY complete SEARCH/REPLACE blocks (no other text)."
-                    )
-                    if retry_idx < max_diff_retries - 1:
-                        logger.info(f"Retrying diff method...")
-                    else:
-                        logger.warning(f"All {max_diff_retries} diff attempts failed, will fallback to full rewrite")
-            except Exception as e:
-                logger.warning(f"Diff attempt {retry_idx + 1}/{max_diff_retries} failed with exception: {e}")
-                retry_note = (
-                    f"Your previous diff failed to apply due to an error: {e}. "
-                    "Please output minimal SEARCH/REPLACE blocks that match the CURRENT code exactly, "
-                    "and ensure every block is complete."
-                )
-                if retry_idx < max_diff_retries - 1:
-                    logger.info(f"Retrying diff method...")
-                else:
-                    logger.warning(f"All {max_diff_retries} diff attempts failed, will fallback to full rewrite")
-
-        if code is None and total_applied > 0 and current_code.strip() != parent_node.code.strip():
-            code = current_code
-            if plan is None:
-                plan = "Partial diff patches applied; continuing with partially fixed code."
+        try:
+            patched, applied, _, response = apply_diff_with_retry(
+                None, parent_node.code,
+                regenerate_fn=ask_for_diff, change_goal="actually fixes the reported error",
+            )
+        except Exception as e:
+            if is_provider_error(e):
+                raise  # provider limit/auth/network: a full rewrite would hit the same provider
+            logger.warning(f"Diff debug failed with exception: {e}")
+            patched = None
+        if patched is not None:
+            code, prompt_complete = patched, last_prompt[0]
+            plan = extract_plan_from_diff_response(response).strip()
+            if not plan:
+                error_parts = []
+                if getattr(parent_node, "exc_type", None):
+                    error_parts.append(f"Parent error: {parent_node.exc_type}")
+                if getattr(parent_node, "analysis", None):
+                    error_parts.append(f"Parent analysis: {parent_node.analysis}")
+                plan = " | ".join(error_parts) or "I will debug the code to fix the bug."
+            logger.info(f"Applied {applied} diff patch(es) for node {parent_node.id}")
 
     if code is None:
         logger.info(f"Falling back to full code rewrite debugging method for node {parent_node.id}")
@@ -301,13 +211,7 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
         plan, code = plan_and_code_query(
             agent, prompt_complete, parent_code=parent_node.code,
             retry_note=DIFF_REWRITE_NOTE if agent.acfg.use_diff_mode else "",
+            role="debug",
         )
 
-    from_topk = getattr(parent_node, '_topk_triggered', False)
-
-    new_node = SearchNode(plan=plan, code=code, parent=parent_node, stage="debug",
-                        local_best_node=parent_node.local_best_node, from_topk=from_topk)
-    register_node(agent, new_node, prompt_complete, parent_node=parent_node)
-
-    logger.info(f"[debug] {parent_node.id} → node {new_node.id}")
-    return new_node
+    return make_child(agent, parent_node, "debug", plan, code, prompt_complete)

@@ -1,5 +1,4 @@
 import ast
-import json
 import re
 
 import black
@@ -15,24 +14,6 @@ def is_valid_python_script(script):
         return True
     except SyntaxError:
         return False
-
-
-def extract_jsons(text):
-    json_objects = []
-    matches = re.findall(r"\{.*?\}", text, re.DOTALL)
-    for match in matches:
-        try:
-            json_obj = json.loads(match)
-            json_objects.append(json_obj)
-        except json.JSONDecodeError:
-            pass
-
-    if len(json_objects) == 0 and not text.endswith("}"):
-        json_objects = extract_jsons(text + "}")
-        if len(json_objects) > 0:
-            return json_objects
-
-    return json_objects
 
 
 def trim_long_string(string, threshold=5100, k=2500):
@@ -130,36 +111,6 @@ def extract_plan_from_diff_response(text: str) -> str:
         return cut_at_stop(candidate).strip()
 
     return cut_at_stop(text).strip()
-
-
-def extract_review(text):
-    parsed_codes = []
-
-    matches = re.findall(r"```(json)?\n*(.*?)\n*```", text, re.DOTALL)
-    for match in matches:
-        code_block = match[1]
-        parsed_codes.append(code_block)
-
-    if len(parsed_codes) == 0:
-        matches = re.findall(r"^(```(json)?)?\n?(.*?)\n?(```)?$", text, re.DOTALL)
-        if matches:
-            code_block = matches[0][2]
-            parsed_codes.append(code_block)
-
-    if len(parsed_codes) == 0 or not parsed_codes[0].strip():
-        json_objects = extract_jsons(text)
-        if len(json_objects) > 0:
-            return json_objects[0]
-        raise ValueError(f"No JSON found in text")
-
-    try:
-        review = json.loads(parsed_codes[0].strip())
-        return review
-    except json.JSONDecodeError:
-        json_objects = extract_jsons(text)
-        if len(json_objects) > 0:
-            return json_objects[0]
-        raise
 
 
 def format_code(code) -> str:

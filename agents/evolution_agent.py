@@ -5,21 +5,20 @@ import logging
 
 from typing import Any
 
-from llm import compile_prompt_to_md
 from engine.search_node import SearchNode
 from utils.response import wrap_code
-from agents.triggers import get_patience_counter
+from agents.triggers import plateau_state
 from agents.prompts import (
     ROBUSTNESS_GENERALIZATION_STRATEGY,
     prompt_resp_fmt,
     get_impl_guideline_from_agent,
 )
 from agents.improve_agent import run as run_improve
-from agents.planner import run_planner, build_planner_task, build_planner_suffix, build_chat_prompt_for_model
-from agents.coder import plan_and_code_query
-from agents.coder.base_coder import DIFF_REWRITE_NOTE
-from agents.coder.diff_coder import diff_generate_and_apply
-from agents.triggers import register_node
+from agents.planner import run_planner, build_planner_task, build_planner_suffix
+from agents.coder.diff_coder import diff_from_plan
+from agents.prompts.assemble import instructions_md, memory_md, opener, role_prompt
+from agents.common import spawn_child
+from agents.prompts.shared import build_change_plan_format
 
 logger = logging.getLogger("MLEvolve")
 
@@ -66,21 +65,9 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
         "Code": wrap_code(parent_node.code),
     }
 
-    success_patience, total_patience, branch_best_score = get_patience_counter(agent, parent_node)
-    use_magnitude_prompt = (success_patience >= 2) or (total_patience >= 5)
+    use_magnitude_prompt, success_patience, total_patience, best_score_str = plateau_state(agent, parent_node, "EVOLUTION ")
 
     if use_magnitude_prompt:
-        trigger_reason = []
-        if success_patience >= 2:
-            trigger_reason.append(f"success_patience={success_patience}>=2")
-        if total_patience >= 5:
-            trigger_reason.append(f"total_patience={total_patience}>=5")
-        logger.warning(f"🔥 EVOLUTION PLATEAU DETECTED! Triggered by: {' AND '.join(trigger_reason)}, using Magnitude-Based prompt")
-        if branch_best_score is None:
-            best_score_str = "N/A (no successful nodes yet)"
-        else:
-            best_score_str = f"{branch_best_score:.4f}"
-
         prompt["Instructions"] |= {
             "🔥 Evolution Strategy: Magnitude-Based Reasoning": [
                 "",
@@ -88,17 +75,19 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
                 "",
                 "Do NOT just tweak parameters. Classify your change into these 3 Tiers:",
                 "",
-                "**Tier 1: Optimization (The \"How\")**",
-                "- Keep model architecture and data fixed. Only change training details.",
-                "- Examples: Hyperparameters, learning rate schedules, random seeds.",
+                "Stay within pure zero-shot Chronos-2 + causal retrieval (NO ensembling, NO fine-tuning, NO GBDT/Ridge/MLP/ARIMA).",
                 "",
-                "**Tier 2: Representation & Components (The \"What\")**",
-                "- Change specific modules while keeping the overall paradigm.",
-                "- Examples: Swap backbone, change loss function, add regularization.",
+                "**Tier 1: Fine Calibration (The \"How\")**",
+                "- Keep the retrieval mechanism and features fixed. Only retune their settings.",
+                "- Examples: Point decay, MI bin/window, covariate count, re-ranking blend weight.",
                 "",
-                "**Tier 3: Systemic Paradigm Shift (The \"Architecture\")**",
-                "- Fundamentally change the approach based on trajectory insights.",
-                "- Examples: Paradigm shift (GBDT→NN), ensemble model, pseudo-labeling.",
+                "**Tier 2: Causal Retrieval & Feature Mechanism (The \"What\")**",
+                "- Change one mechanism while keeping the overall pipeline.",
+                "- Examples: Calm/volatile regime re-ranking, a new causal 138-variable feature family, analog diversity or causal dynamic K.",
+                "",
+                "**Tier 3: Context & Covariate Architecture (The \"Architecture\")**",
+                "- Rework how contexts and covariates are built, based on trajectory insights.",
+                "- Examples: Shock vs reversal covariates (raw dollar-price targets kept), multi-scale causal retrieval.",
                 "",
                 "**Current Status**:",
                 f"- Best Score: {best_score_str}",
@@ -118,60 +107,43 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
         }
     else:
         prompt["Instructions"] |= {
-            "🔬 Critical: Scientific Approach to Evolution": [
-                "",
-                "⚠️ **MANDATORY FORMAT REQUIREMENT**",
-                "You MUST structure your plan using the following EXACT format:",
-                "",
-                "```",
-                "CHANGES (list ALL modifications, one or multiple):",
-                "",
-                "Change #1: [Category: Data Augmentation / Model Architecture / Loss Function / Optimization / Regularization / Training Strategy]",
-                "- What: [Describe the SPECIFIC technical modification you will make]",
-                "- Why: [Based on trajectory, explain why THIS TASK needs this specific change]",
-                "",
-                "Change #2 (if applicable): [Category]",
-                "- What: [Describe the SPECIFIC technical modification]",
-                "- Why: [Based on trajectory, explain why THIS TASK needs this specific change]",
-                "",
-                "[Add more changes if needed, but keep them focused and related]",
-                "",
-                "---",
-                "",
-                "WHY current solution limited (based on trajectory analysis):",
-                "- Root cause: [What patterns from evolution history reveal the limitation?]",
-                "- Evidence: [Specific steps/metrics from trajectory that support this diagnosis]",
-                "",
-                "HOW these changes build on learned patterns:",
-                "- Mechanism: [How does this apply lessons from successful/failed steps in trajectory?]",
-                "- Expected improvement: [Concrete prediction based on trajectory patterns]",
-                "- Trajectory insight: [What specific lesson from evolution history guides this choice?]",
-                "",
-                "KEEP UNCHANGED (must explicitly list):",
-                "- Random seed: [specify value, e.g., 42]",
-                "- Data split: [must be identical to parent]",
-                "- Successful elements from trajectory: [list what worked and should be preserved]",
-                "```",
-                "",
-                "⚠️ Plans that do not follow this structure will be considered invalid.",
-                "",
-                "---",
-                "",
-                "**Guidelines on Learning from Trajectory**:",
-                "",
-                "- **Identify patterns**: Look for what worked (e.g., \"Step 2→3: augmentation +5%\") and what didn't",
-                "- **Build on success**: If technique X improved performance, consider enhancing it further",
-                "- **Avoid repeated failures**: If approach Y failed multiple times, try a different direction",
-                "- **Extract root causes**: Why did certain changes work? Apply that understanding to new changes",
-                "",
-                "⚠️ **Key Principle**: Evolution means learning from history, not random mutation.",
-                "Use trajectory evidence to guide your changes, not gut feeling.",
-                "",
-                "---",
-                "",
-                "⚠️ This structured format enables proper performance tracking and knowledge accumulation.",
-                "Your reasoning should clearly show how you learned from the evolution trajectory.",
-            ],
+            "🔬 Critical: Scientific Approach to Evolution": build_change_plan_format(
+                changes=[
+                    ["Change #1: [Category: Data Augmentation / Model Architecture / Loss Function / Optimization / Regularization / Training Strategy]",
+                     "- What: [Describe the SPECIFIC technical modification you will make]",
+                     "- Why: [Based on trajectory, explain why THIS TASK needs this specific change]"],
+                    ["Change #2 (if applicable): [Category]",
+                     "- What: [Describe the SPECIFIC technical modification]",
+                     "- Why: [Based on trajectory, explain why THIS TASK needs this specific change]"],
+                ],
+                analysis=[
+                    "WHY current solution limited (based on trajectory analysis):",
+                    "- Root cause: [What patterns from evolution history reveal the limitation?]",
+                    "- Evidence: [Specific steps/metrics from trajectory that support this diagnosis]",
+                    "",
+                    "HOW these changes build on learned patterns:",
+                    "- Mechanism: [How does this apply lessons from successful/failed steps in trajectory?]",
+                    "- Expected improvement: [Concrete prediction based on trajectory patterns]",
+                    "- Trajectory insight: [What specific lesson from evolution history guides this choice?]",
+                ],
+                keep=["- Successful elements from trajectory: [list what worked and should be preserved]"],
+                guidance=[
+                    "**Guidelines on Learning from Trajectory**:",
+                    "",
+                    "- **Identify patterns**: Look for what worked (e.g., \"Step 2→3: augmentation +5%\") and what didn't",
+                    "- **Build on success**: If technique X improved performance, consider enhancing it further",
+                    "- **Avoid repeated failures**: If approach Y failed multiple times, try a different direction",
+                    "- **Extract root causes**: Why did certain changes work? Apply that understanding to new changes",
+                    "",
+                    "⚠️ **Key Principle**: Evolution means learning from history, not random mutation.",
+                    "Use trajectory evidence to guide your changes, not gut feeling.",
+                    "",
+                    "---",
+                    "",
+                    "⚠️ This structured format enables proper performance tracking and knowledge accumulation.",
+                    "Your reasoning should clearly show how you learned from the evolution trajectory.",
+                ],
+            ),
         }
 
     prompt["Instructions"] |= {
@@ -191,42 +163,15 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
     if not agent.acfg.use_diff_mode:
         prompt["Instructions"] |= prompt_resp_fmt()
 
-    instructions = "\n# Instructions\n\n"
-    instructions += compile_prompt_to_md(prompt["Instructions"], 2)
-
-    memory_section = ""
-    if prompt.get("Memory", "").strip():
-        memory_section = f"\n# Memory\nBelow is a record of previous improvement attempts and their outcomes:\n {prompt['Memory']}\n"
-
-    user_prompt = f"\n# Task description\n{prompt['Task description']}{memory_section}{prompt['Branch Evolution History']}\n\n{instructions}"
-    assistant_prefix = f"Let me approach this systematically.\nFirst, I'll review the dataset:\n{agent.data_preview}\nThe current solution uses the following code:\n{prompt['Previous solution']['Code']}\nIts output was:\n{output}\nBuilding on this and my evolution trajectory, I'll develop an improved approach."
-    prompt_complete = build_chat_prompt_for_model(agent.acfg.code.model, introduction, user_prompt, assistant_prefix)
+    user_prompt = (f"\n# Task description\n{prompt['Task description']}{memory_md(prompt.get('Memory', ''))}"
+                   f"{prompt['Branch Evolution History']}\n\n{instructions_md(prompt['Instructions'])}")
+    assistant_prefix = f"{opener(agent.data_preview, 'review')}\nThe current solution uses the following code:\n{prompt['Previous solution']['Code']}\nIts output was:\n{output}\nBuilding on this and my evolution trajectory, I'll develop an improved approach."
+    prompt_complete = role_prompt(agent, "coder", introduction, user_prompt, assistant_prefix)
 
     parent_node.add_expected_child_count()
 
-    if agent.acfg.use_diff_mode:
-        try:
-            logger.info(f"Using diff evolution for node {parent_node.id}")
-            plan, code = _diff_evolution(agent, prompt, agent.data_preview, parent_node)
-        except Exception as e:
-            logger.warning(f"Diff evolution failed: {e}, falling back to full evolution")
-            plan, code = plan_and_code_query(
-                agent, prompt_complete, parent_code=parent_node.code, retry_note=DIFF_REWRITE_NOTE,
-            )
-    else:
-        plan, code = plan_and_code_query(agent, prompt_complete, parent_code=parent_node.code)
-
-    from_topk = getattr(parent_node, '_topk_triggered', False)
-
-    new_node = SearchNode(plan=plan, code=code, parent=parent_node, stage="evolution",
-                        local_best_node=parent_node.local_best_node, from_topk=from_topk)
-    register_node(agent, new_node, prompt_complete, parent_node=parent_node)
-
-    if hasattr(parent_node, '_topk_triggered'):
-        parent_node._topk_triggered = False
-
-    logger.info(f"[evolution] {parent_node.id} → node {new_node.id}")
-    return new_node
+    return spawn_child(agent, parent_node, "evolution", prompt_complete, label="evolution",
+                       diff_fn=lambda: _diff_evolution(agent, prompt, agent.data_preview, parent_node))
 
 
 # ============ Diff evolution pipeline ============
@@ -280,16 +225,8 @@ def _diff_evolution(agent, prompt_base, data_preview, parent_node):
         your_task_section=_EVOLUTION_PLANNER_TASK,
         assistant_suffix=build_planner_suffix(prompt_base, data_preview, context, extra_text=_build_evolution_suffix_extra(context)),
         stage_name="EvolutionPlanning",
+        role="evolution",
     )
-
-    modules = planning_result.get('module', [])
-    plans = planning_result.get('plan', {})
-
-    if not planning_result.get("parse_success", False):
-        raise RuntimeError("Evolution planner returned empty result, triggering outer fallback")
-
-    if not modules and plans:
-        planning_result['module'] = list(plans.keys())
 
     extra_context = ""
     if branch_history:
@@ -299,13 +236,13 @@ def _diff_evolution(agent, prompt_base, data_preview, parent_node):
             f"then use these insights to make more informed improvements."
         )
 
-    return diff_generate_and_apply(
-        agent_instance=agent,
-        planning_result=planning_result,
+    return diff_from_plan(
+        agent, planning_result, "EvolutionPlanning",
         parent_code=parent_node.code,
         data_preview=data_preview,
         execution_output=context["execution_output"],
         introduction=_EVOLUTION_DIFF_INTRODUCTION,
         extra_context=extra_context,
         learning_guidance="Learn from evolution trajectory - use the evolution history to guide your changes. Build on successful patterns and avoid repeating failed approaches from the trajectory.",
+        role="coder",
     )

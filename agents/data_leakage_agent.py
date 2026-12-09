@@ -6,6 +6,7 @@ from typing import cast
 from llm import FunctionSpec, query
 from engine.search_node import SearchNode
 from utils.response import wrap_code
+from agents.prompts import harf_rules as R
 
 logger = logging.getLogger("MLEvolve")
 
@@ -59,18 +60,16 @@ DATA_LEAKAGE_CHECK_SPEC = FunctionSpec(
 def run(agent, node: SearchNode) -> dict:
     try:
         introduction = (
-            "You are an expert machine learning engineer specializing in detecting data leakage issues. "
-            "You need to analyze the following code to determine if it has data leakage problems that "
-            "could lead to unrealistically high validation metrics but poor test performance.\n\n"
-            "Common data leakage patterns:\n"
-            "1. Using test/validation data during training (e.g., fitting transformers on full dataset)\n"
-            "2. Incorrect train/validation split (e.g., temporal leakage in time-series, group leakage)\n"
-            "3. Feature engineering using global statistics that include validation/test data\n"
-            "4. Data augmentation that duplicates validation samples into training set\n"
-            "5. Using target information that wouldn't be available at prediction time\n"
-            "Note: Some tasks are genuinely simple and achieving perfect or near-perfect scores is reasonable. "
-            "For example, binary classification with clear visual patterns (like cactus detection) can legitimately "
-            "achieve 0.99-1.0 accuracy. Consider the task complexity before declaring leakage."
+            "You are an expert quantitative time-series & ML auditor specializing in detecting temporal data leakage "
+            "and architectural violations in HARF (Retrieval-Augmented Zero-Shot Chronos-2) crude oil forecasting pipelines.\n\n"
+            "STRICT HARF CAUSAL & ARCHITECTURAL AUDIT RULES (flag has_leakage=true if ANY violated):\n"
+            + "".join(f"{i}. Causality: {rule}\n" for i, rule in enumerate(R.CAUSALITY, 1))
+            + f"{len(R.CAUSALITY) + 1}. Forbidden modeling shortcuts: " + "; ".join(R.FORBIDDEN) + ".\n"
+            + f"{len(R.CAUSALITY) + 2}. Evaluation integrity: forecasts come from `harf_runtime.run_origins` and the "
+            "score from `harf_runtime.finish` (Full MAE over all 2,688 predictions); the solution must not compute "
+            "or print its own score.\n\n"
+            f"If the code is strictly causal, pure zero-shot Chronos-2 + Retrieval, and legitimately improves MAE below "
+            f"the {R.BASELINE_MAE} baseline, return has_leakage=false with a clear justification."
         )
 
         prompt = {
@@ -87,10 +86,8 @@ def run(agent, node: SearchNode) -> dict:
                 system_message=prompt,
                 user_message=None,
                 func_spec=DATA_LEAKAGE_CHECK_SPEC,
-                model=agent.acfg.feedback.model,
-                stage="feedback",
-                temperature=agent.acfg.feedback.temp,
-                cfg=agent.cfg
+                role="data_leakage",
+                cfg=agent.cfg,
             ),
         )
 

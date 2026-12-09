@@ -15,8 +15,8 @@ import json
 import logging
 from typing import Dict, Any, Union
 
-from llm import generate, compile_prompt_to_md
-from llm.model_profiles import thinking_json_incompatible
+from llm import generate, resolve_role_config
+from agents.prompts.assemble import build_model_prompt, instructions_md, opener
 
 logger = logging.getLogger("MLEvolve")
 
@@ -83,38 +83,9 @@ def get_component_descriptions() -> Dict[str, str]:
     return {agent.name: agent.description for agent in step_agents}
 
 
-# ============ Model-specific prompt formatting ============
-
-def build_model_prompt(
-    model_name: str,
-    introduction: str,
-    user_prompt: str,
-    assistant_suffix: str,
-):
-    """Build prompt for model. Gemini: plain text. Qwen/OpenAI: chat dict {system, user, assistant}."""
-    if (model_name or "").lower().startswith("gemini"):
-        return f"{introduction}\n\n{user_prompt}\n\n{assistant_suffix}"
-    return {
-        "system": introduction,
-        "user": user_prompt,
-        "assistant": assistant_suffix,
-    }
-
-
-def build_chat_prompt_for_model(
-    model_name: str,
-    introduction: str,
-    user_prompt: str,
-    assistant_prefix: str,
-):
-    """Build prompt for agents (draft/improve/fusion/etc). Gemini: plain text. Qwen/OpenAI: chat dict."""
-    if (model_name or "").lower().startswith("gemini"):
-        return f"{introduction}\n\n{user_prompt}\n\n{assistant_prefix}"
-    return {
-        "system": introduction,
-        "user": user_prompt,
-        "assistant": assistant_prefix,
-    }
+def component_descriptions_text() -> str:
+    """The modules a plan may target, one `- **name**: description` line each."""
+    return "\n".join(f"- **{name}**: {desc}" for name, desc in get_component_descriptions().items())
 
 
 # ============ Response parser ============
@@ -255,8 +226,7 @@ def build_planner_suffix(
     execution_output = context.get("execution_output", "")
 
     suffix = (
-        f"Let me approach this systematically.\n"
-        f"First, I'll examine the dataset:\n{data_preview}\n"
+        f"{opener(data_preview)}\n"
         f"Regarding this task, I previously made attempts with the following code:\n{code}\n"
         f"The execution of this code yielded the following results:\n{wrap_code(execution_output, lang='')}\n"
     )
@@ -278,12 +248,10 @@ def run_planner(
     extra_prompt_sections: Dict[str, str] | None = None,
     max_retries: int = 3,
     stage_name: str = "Planning",
+    role: str = "planner",
 ) -> Dict[str, Any]:
-    component_descriptions = get_component_descriptions()
-    component_desc_parts = [f"- **{name}**: {desc}" for name, desc in component_descriptions.items()]
-    component_desc_text = "\n".join(component_desc_parts)
-
-    planning_prompt_dict = prompt_base.copy()
+    component_desc_text = component_descriptions_text()
+    planning_prompt_dict = {**prompt_base, "Instructions": dict(prompt_base["Instructions"])}
 
     planning_prompt_dict["Instructions"]["Response Format"] = [
         "",
@@ -293,7 +261,7 @@ def run_planner(
         PLANNING_JSON_FORMAT,
         "",
         "**CRITICAL Requirements:**",
-        f"- `reason`: 1-4 sentences explaining why these components are the best targets now, including root cause analysis.",
+        "- `reason`: 1-4 sentences explaining why these components are the best targets now, including root cause analysis.",
         f"- `module`: An **array** of module names. Each element **MUST be one of**: {', '.join([repr(m) for m in PLANNING_ALLOWED_MODULES])}",
         "- `plan`: An object where:",
         "    * Keys **MUST be exactly the same** as module names in the `module` array",
@@ -308,8 +276,7 @@ def run_planner(
 
     planning_prompt_dict["Available Components"] = component_desc_text
 
-    instructions = "\n# Instructions\n\n"
-    instructions += compile_prompt_to_md(planning_prompt_dict["Instructions"], 2)
+    instructions = instructions_md(planning_prompt_dict["Instructions"])
 
     memory_section = ""
     memory_text = planning_prompt_dict.get("Memory", "")
@@ -332,101 +299,57 @@ def run_planner(
     ])
     user_prompt = "".join(user_prompt_parts)
 
-    model_name = agent_instance.acfg.code.model.lower()
+    model_name = resolve_role_config(agent_instance.cfg, role)[0].lower()
     planning_prompt_complete = build_model_prompt(
         model_name=model_name,
         introduction=planning_prompt_dict.get("Introduction", ""),
         user_prompt=user_prompt,
-        assistant_suffix=assistant_suffix,
+        assistant_text=assistant_suffix,
     )
 
+    return query_planning_json(agent_instance, planning_prompt_complete, role, stage_name, max_retries)
+
+
+def query_planning_json(agent_instance, prompt_complete, role: str, stage_name: str,
+                        max_retries: int = 3) -> Dict[str, Any]:
+    """Ask for the module/plan JSON until it parses and names at least one module (or a plan); after
+    `max_retries` invalid answers returns parse_success=False, which makes the caller fall back to a rewrite."""
     planning_result = None
     for attempt in range(max_retries):
-        logger.info(f"Calling {stage_name} Agent to analyze which modules to modify... (attempt {attempt + 1}/{max_retries})")
-
-        json_schema = PLANNING_JSON_SCHEMA
-
-        planning_response = generate(
-            prompt=planning_prompt_complete,
-            temperature=agent_instance.acfg.code.temp,
-            cfg=agent_instance.cfg,
-            json_schema=json_schema,
+        logger.info(f"Calling {stage_name} Agent (role={role})... (attempt {attempt + 1}/{max_retries})")
+        planning_result = parse_planning_response(
+            generate(prompt=prompt_complete, cfg=agent_instance.cfg, json_schema=PLANNING_JSON_SCHEMA, role=role)
         )
-
-        planning_result = parse_planning_response(planning_response)
-        parse_success = planning_result.get("parse_success", True)
-
-        if not parse_success:
+        if not planning_result.get("parse_success", True):
             logger.error(f"❌ {stage_name} attempt {attempt + 1}: JSON parsing failed")
             if attempt < max_retries - 1:
-                logger.info(f"Retrying {stage_name} Agent (JSON parsing failed)...")
                 continue
-            raw = planning_result.get("raw_response", "")
-            if raw and thinking_json_incompatible(agent_instance.acfg.code.model):
-                logger.warning("Qwen thinking mode: using raw response as fallback plan")
-                return {
-                    "reason": raw,
-                    "module": [],
-                    "plan": {},
-                    "parse_success": True,
-                    "raw_response": raw,
-                }
-            logger.error(f"All {stage_name} attempts failed due to JSON parsing errors")
             return planning_result
 
         modules = planning_result.get("module", [])
         plans = planning_result.get("plan", {})
-        has_plan = isinstance(plans, dict) and len(plans) > 0
-
-        if len(modules) > 0:
-            if len(plans) == 0:
-                logger.warning(
-                    f"⚠️ {stage_name} returned modules {modules} but empty 'plan' field."
-                )
+        if modules:
+            if not plans:
+                logger.warning(f"⚠️ {stage_name} returned modules {modules} but empty 'plan' field.")
                 if attempt < max_retries - 1:
-                    logger.info(f"Retrying {stage_name} Agent (modules selected but plan is empty)...")
                     continue
                 logger.warning("Proceeding with modules + reason only on last attempt.")
             elif len(plans) < len(modules):
-                missing = set(modules) - set(plans.keys())
-                logger.warning(f"⚠️ {stage_name} returned modules {modules} but 'plan' missing keys: {missing}")
-
+                logger.warning(f"⚠️ {stage_name} 'plan' missing keys: {set(modules) - set(plans)}")
             logger.info(f"✅ {stage_name} Result: {planning_result['reason']}")
             logger.info(f"Modules to modify: {modules}")
-            if plans:
-                logger.info(f"Plans provided for: {list(plans.keys())}")
             return planning_result
-
-        elif has_plan:
-            plan_modules = list(plans.keys())
-            logger.info(f"{stage_name}: No modules in 'module' field, but found {len(plan_modules)} modules in 'plan': {plan_modules}")
-            planning_result["module"] = plan_modules
-            logger.info(f"✅ {stage_name} Result: {planning_result['reason']}")
+        if isinstance(plans, dict) and plans:
+            planning_result["module"] = list(plans)
+            logger.info(f"✅ {stage_name} Result (modules from plan keys): {planning_result['reason']}")
             return planning_result
-
-        else:
-            logger.warning(f"⚠️ {stage_name} attempt {attempt + 1}: No modules selected and no plan provided")
-            if parse_success:
-                logger.warning(f"Reason provided: {planning_result.get('reason', 'N/A')}")
-            if attempt < max_retries - 1:
-                logger.info(f"Retrying {stage_name} Agent (no modules selected)...")
-                continue
+        logger.warning(f"⚠️ {stage_name} attempt {attempt + 1}: No modules selected and no plan provided")
 
     logger.warning(f"❌ {stage_name} Agent failed after all retries, returning empty result (will trigger fallback)")
-    raw = planning_result.get("raw_response", "") if planning_result else ""
-    if raw and thinking_json_incompatible(agent_instance.acfg.code.model):
-        logger.warning(f"Qwen thinking mode: using raw response as fallback plan")
-        return {
-            "reason": raw,
-            "module": [],
-            "plan": {},
-            "parse_success": True,
-            "raw_response": raw,
-        }
     return {
         "reason": f"{stage_name} Agent failed after retries (invalid responses), falling back to full rewrite",
         "module": [],
         "plan": {},
         "parse_success": False,
-        "raw_response": raw,
+        "raw_response": planning_result.get("raw_response", "") if planning_result else "",
     }

@@ -1,10 +1,8 @@
-"""Stepwise code generation mode.
+"""Stepwise code generation mode (draft stage).
 
-Provides stepwise code generation using multi-agent collaboration where specialized
-agents handle different stages of the ML pipeline:
-  - data_processing_and_feature_engineering
-  - model_design
-  - training_evaluation
+Specialised step agents each write one part of the pipeline
+(data_processing_and_feature_engineering -> model_design -> training_evaluation); a merge call joins
+their snippets into one runnable script.
 
 Main entry: stepwise_plan_and_code_query()
 """
@@ -13,26 +11,53 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from typing import List, Tuple, Dict, Any
+from typing import Any, Dict, List, Tuple
 
-from llm import generate, compile_prompt_to_md
-from utils.response import extract_code, extract_text_up_to_code, wrap_code
-from agents.planner.base_planner import (
-    PLANNING_ALLOWED_MODULES,
-    PLANNING_JSON_FORMAT,
-    PLANNING_JSON_SCHEMA,
-    parse_planning_response,
-)
+from utils.response import wrap_code
+from .base_coder import plan_and_code_query
+from agents.prompts.assemble import instructions_md, memory_md, opener
 
 logger = logging.getLogger("MLEvolve")
 
 
-@dataclass
-class StepwiseContext:
-    stage: str = "draft"
-    memory: str = ""
-    previous_code: str = ""
-    execution_output: str = ""
+_PRETRAIN_GUIDELINES = {
+    "model_design": [
+        "**CRITICAL: You MUST prioritize using the recommended pretrained models provided in the Implementation guideline section below.**",
+        "The pretrained models are STRONGLY RECOMMENDED and should be your default first choice.",
+        "Only use custom architectures if the pretrained models are clearly unsuitable for this specific task."
+    ],
+    "data_processing_and_feature_engineering": [
+        "**IMPORTANT: Be aware that pretrained models may be used in later steps. Consider the input requirements of common pretrained models (e.g., image size, normalization, data format) when preparing the data and engineering features.**",
+        "For image tasks, ensure data is prepared in a format compatible with standard pretrained models (e.g., PIL Image, numpy arrays, proper image sizes).",
+        "For text tasks, ensure text data is properly tokenized and formatted for potential transformer models.",
+    ],
+}
+
+_STEP_IMPL_GUIDELINES = [
+    "The code for this step must be self-contained and can be integrated with other steps.",
+    "Use clear variable names that are consistent with previous steps.",
+    "Do not duplicate code from previous steps - assume those parts already exist.",
+    "Make sure to handle edge cases appropriately.",
+]
+
+_MERGE_GUIDELINES = [
+    "- Combine all code sections into a single, runnable Python script",
+    "- CRITICAL: You are a MERGER, not a designer. Faithfully integrate the code from all steps. Do NOT introduce new models, algorithms, or approaches that were not in the original steps.",
+    "- Ensure variable names are consistent across steps",
+    "- Remove duplicate imports and definitions",
+    "- Resolve conflicts between steps by following the earlier step's design (e.g., model_design defines the model, training_evaluation trains it)",
+    "- Ensure the execution flow is logical: data processing & feature engineering -> model design -> training & evaluation",
+    "- Make sure the final code prints validation metric (must match task's Evaluation section) and saves submission.csv",
+    "- The code should be a single-file Python program that can be executed as-is",
+    "- Assume previous steps have NOT been executed; do not skip execution steps and only read files or outputs.",
+    "- All parts must work together seamlessly",
+]
+
+_MERGE_INTRODUCTION = (
+    "You are a Kaggle grandmaster attending a competition, an expert in writing clean, efficient, and competition-winning Python code for ML tasks. "
+    "You have received code snippets from a team of specialized agents, each focusing on a specific part of the ML pipeline. "
+    "Your critical task is to intelligently merge these partial scripts into a single, cohesive, and fully runnable Python script."
+)
 
 
 @dataclass
@@ -42,366 +67,63 @@ class StepAgent:
     description: str
     guidelines: List[str]
 
-    def generate(
-        self,
-        task_desc: str,
-        data_preview: str,
-        previous_steps: List[Dict[str, str]],
-        prompt_base: Dict[str, Any],
-        agent_instance,
-        context: StepwiseContext,
-        retries: int = 3,
-        improvement_mode: bool = False,
-        previous_module_code: str = "",
-        improvement_strategy: str = "",
-    ) -> Tuple[str, str]:
-        prompt = self._build_prompt(
-            task_desc=task_desc,
-            data_preview_str=data_preview,
-            previous_steps=previous_steps,
-            prompt_base=prompt_base,
-            agent_instance=agent_instance,
-            context=context,
-            improvement_mode=improvement_mode,
-            previous_module_code=previous_module_code,
-            improvement_strategy=improvement_strategy,
+    def prompt(self, prompt_base: Dict[str, Any], data_preview: str, previous_steps: List[Dict[str, str]],
+               use_pretrain: bool, memory: str) -> str:
+        introduction = (
+            prompt_base.get("Introduction", "") + "\n\n"
+            f"You are currently focusing on the '{self.name}' step of the solution. "
+            "Your task is to write ONLY the code for this specific step, not the complete solution."
         )
+        prev_summary = "\n\n".join(
+            f"### {step['name']}\n**Plan:** {step['plan']}\n**Code:**\n{wrap_code(step['code'])}"
+            for step in previous_steps
+        ) or "This is the first step, no previous steps."
+        guidelines = (_PRETRAIN_GUIDELINES.get(self.name, []) if use_pretrain else []) + self.guidelines
 
-        completion_text = None
-        for _ in range(retries):
-            completion_text = generate(
-                prompt=prompt,
-                temperature=agent_instance.acfg.code.temp,
-                cfg=agent_instance.cfg
-            )
-            code = extract_code(completion_text)
-            nl_text = extract_text_up_to_code(completion_text)
-
-            if code:
-                return nl_text, code
-
-            logger.debug(f"Extraction retry for {self.name}...")
-        logger.warning(f"Code extraction failed after retries for {self.name}")
-        raise ValueError(f"Code extraction failed after retries for {self.name}")
-
-    def _build_prompt(
-        self,
-        task_desc: str,
-        data_preview_str: str,
-        previous_steps: List[Dict[str, str]],
-        prompt_base: Dict[str, Any],
-        agent_instance,
-        context: StepwiseContext,
-        improvement_mode: bool = False,
-        previous_module_code: str = "",
-        improvement_strategy: str = "",
-    ) -> str:
-        base_intro = prompt_base.get("Introduction", "")
-
-        if context.stage == "improve":
-            if improvement_mode and previous_module_code:
-                step_specific_intro = (
-                    f"You are currently working on improving the '{self.name}' step of the solution. "
-                    f"Your task is to write ONLY the improved code for this specific step, based on the previous module code and the improvement strategy provided below. "
-                    f"Improvement Strategy: {improvement_strategy if improvement_strategy else 'Improve this module based on the execution results.'}"
-                )
-            else:
-                step_specific_intro = (
-                    f"You are currently working on the '{self.name}' step of the solution. "
-                    f"Your task is to write ONLY the code for this specific step that aligns with the overall improvement strategy. "
-                    f"Base your implementation on the previous solution and execution results provided below, ensuring it integrates well with the improved approach."
-                )
-        else:
-            step_specific_intro = (
-                f"You are currently focusing on the '{self.name}' step of the solution. "
-                f"Your task is to write ONLY the code for this specific step, not the complete solution."
-            )
-        introduction = base_intro + "\n\n" + step_specific_intro
-
-        prev_summary = ""
-        if previous_steps:
-            prev_parts = []
-            for step in previous_steps:
-                prev_parts.append(f"### {step['name']}\n**Plan:** {step['plan']}\n**Code:**\n{wrap_code(step['code'])}")
-            prev_summary = "\n\n".join(prev_parts)
-        else:
-            prev_summary = "This is the first step, no previous steps."
-
-        guidelines_to_use = self.guidelines.copy()
-
-        use_pretrain = (
-            hasattr(agent_instance, 'use_coldstart') and
-            agent_instance.use_coldstart and
-            hasattr(agent_instance, 'coldstart_description') and
-            agent_instance.coldstart_description != "None model"
-        )
-
-        if use_pretrain and context.stage == "draft":
-            if self.name == "model_design":
-                pretrain_emphasis = [
-                    "**CRITICAL: You MUST prioritize using the recommended pretrained models provided in the Implementation guideline section below.**",
-                    "The pretrained models are STRONGLY RECOMMENDED and should be your default first choice.",
-                    "Only use custom architectures if the pretrained models are clearly unsuitable for this specific task."
-                ]
-                guidelines_to_use = pretrain_emphasis + guidelines_to_use
-            elif self.name == "data_processing_and_feature_engineering":
-                pretrain_awareness = [
-                    "**IMPORTANT: Be aware that pretrained models may be used in later steps. Consider the input requirements of common pretrained models (e.g., image size, normalization, data format) when preparing the data and engineering features.**",
-                    "For image tasks, ensure data is prepared in a format compatible with standard pretrained models (e.g., PIL Image, numpy arrays, proper image sizes).",
-                    "For text tasks, ensure text data is properly tokenized and formatted for potential transformer models.",
-                ]
-                guidelines_to_use = pretrain_awareness + guidelines_to_use
-
-        guidelines_text = "\n".join([f"- {g}" for g in guidelines_to_use])
-
-        prompt_instructions = prompt_base["Instructions"].copy()
-
-        prompt_instructions["Response format"] = (
+        instructions = dict(prompt_base["Instructions"])
+        instructions["Response format"] = (
             "Your response should be:\n"
             "1. A brief plan (2-3 sentences) describing what you will do in this step\n"
             "2. A single markdown code block (wrapped in ```) containing ONLY the code for this step\n"
             "IMPORTANT: Do NOT write code for other steps. Only write code for the current step."
         )
+        instructions[f"{self.name} guidelines"] = ["\n".join(f"- {g}" for g in guidelines)]
+        if "Implementation guideline" in instructions:
+            impl = instructions["Implementation guideline"]
+            instructions["Implementation guideline"] = (impl if isinstance(impl, list) else [impl]) + _STEP_IMPL_GUIDELINES
 
-        prompt_instructions[f"{self.name} guidelines"] = [guidelines_text]
-
-        if "Implementation guideline" in prompt_instructions:
-            base_impl_guideline = prompt_instructions["Implementation guideline"]
-            step_specific_impl = [
-                "The code for this step must be self-contained and can be integrated with other steps.",
-                "Use clear variable names that are consistent with previous steps.",
-                "Do not duplicate code from previous steps - assume those parts already exist.",
-                "Make sure to handle edge cases appropriately.",
-            ]
-            if isinstance(base_impl_guideline, list):
-                prompt_instructions["Implementation guideline"] = base_impl_guideline + step_specific_impl
-            else:
-                prompt_instructions["Implementation guideline"] = [base_impl_guideline] + step_specific_impl
-
-        prompt: Dict[str, Any] = {
-            "Introduction": introduction,
-            "Task description": task_desc,
-            "Data preview": data_preview_str,
-            "Memory": prompt_base.get("Memory", context.memory if context.memory else ""),
-            "Previous steps": prev_summary,
-            "Current step": {
-                "Name": self.name,
-                "Description": self.description,
-            },
-            "Instructions": prompt_instructions,
-        }
-
-        if context.stage == "improve":
-            if improvement_mode and previous_module_code:
-                prompt["Previous solution"] = {
-                    "Code": wrap_code(previous_module_code),
-                    "Note": f"This is the previous code for the '{self.name}' module. Improve it based on the improvement strategy provided above."
-                }
-            elif "Previous solution" in prompt_base:
-                prompt["Previous solution"] = prompt_base["Previous solution"]
-            elif context.previous_code:
-                prompt["Previous solution"] = {
-                    "Code": wrap_code(context.previous_code),
-                }
-
-        instructions = f"\n# Instructions\n\n"
-        instructions += compile_prompt_to_md(prompt["Instructions"], 2)
-
-        if context.stage == "draft":
-            okay_text = "Let me approach this systematically.\nFirst, I'll examine the dataset:"
-            assistant_suffix = ""
-        elif context.stage == "improve":
-            okay_text = "Let me approach this systematically.\nFirst, I'll examine the dataset:"
-            if improvement_mode and previous_module_code:
-                previous_module_code_wrapped = wrap_code(previous_module_code)
-                execution_output_wrapped = wrap_code(context.execution_output, lang="") if context.execution_output else "(No execution output available)"
-                assistant_suffix = (
-                    f"\nRegarding this task, I previously implemented the '{self.name}' module with the following code:\n{previous_module_code_wrapped}\n"
-                    f"The execution of the full solution yielded the following results:\n{execution_output_wrapped}\n"
-                    f"Improvement Strategy: {improvement_strategy if improvement_strategy else 'Improve this module based on the execution results.'}\n"
-                    f"I need to improve this specific module according to the strategy above, ensuring it integrates well with the other modules."
-                )
-            elif context.previous_code:
-                previous_code_wrapped = wrap_code(context.previous_code)
-                execution_output_wrapped = wrap_code(context.execution_output, lang="") if context.execution_output else "(No execution output available)"
-                assistant_suffix = (
-                    f"\nRegarding this task, I previously made attempts with the following code:\n{previous_code_wrapped}\n"
-                    f"The execution of this code yielded the following results:\n{execution_output_wrapped}\n"
-                    f"I believe that there is likely still room for optimization based on this code, and perhaps some aspects could be further refined and improved to enhance its performance."
-                )
-            else:
-                assistant_suffix = ""
-        else:
-            okay_text = "Let me approach this systematically.\nFirst, I'll examine the dataset:"
-            assistant_suffix = ""
-
-        model_name = agent_instance.acfg.code.model.lower()
-
-        memory_section = ""
-        if prompt.get("Memory", "").strip():
-            if context.stage == "improve":
-                memory_section = f"\n# Memory\nBelow is a record of previous improvement attempts and their outcomes:\n {prompt['Memory']}\n"
-            else:
-                memory_section = f"\n# Memory\nBelow is a record of previous solution attempts and their outcomes:\n {prompt['Memory']}\n"
-
-        previous_solution_section = ""
-        if context.stage == "improve" and "Previous solution" in prompt:
-            previous_solution_section = f"\n# Previous solution\n{prompt['Previous solution']['Code']}\n"
-
+        memory_section = memory_md(memory, records="solution attempts and their outcomes")
         user_prompt = (
-            f"\n# Task description\n{prompt['Task description']}\n\n"
+            f"\n# Task description\n{prompt_base['Task description']}\n\n"
             f"{memory_section}\n"
-            f"{previous_solution_section}"
-            f"# Previous steps\n{prompt['Previous steps']}\n\n"
-            f"# Current step: {prompt['Current step']['Name']}\n{prompt['Current step']['Description']}\n\n"
-            f"{instructions}"
+            f"# Previous steps\n{prev_summary}\n\n"
+            f"# Current step: {self.name}\n{self.description}\n\n"
+            f"{instructions_md(instructions)}"
         )
-        return f"{introduction}\n\n{user_prompt}\n\n{okay_text}\n{prompt['Data preview']}{assistant_suffix}"
+        return f"{introduction}\n\n{user_prompt}\n\n{opener(data_preview)}"
 
 
-
-@dataclass
-class MetaAgent:
-    def merge(
-        self,
-        task_desc: str,
-        data_preview_str: str,
-        step_results: List[Dict[str, str]],
-        prompt_base: Dict[str, Any],
-        agent_instance,
-        context: StepwiseContext,
-        retries: int = 3,
-    ) -> Tuple[str, str]:
-        prompt = self._build_merge_prompt(
-            task_desc=task_desc,
-            data_preview_str=data_preview_str,
-            step_results=step_results,
-            prompt_base=prompt_base,
-            agent_instance=agent_instance,
-            context=context,
-        )
-
-        completion_text = None
-        for _ in range(retries):
-            completion_text = generate(
-                prompt=prompt,
-                temperature=agent_instance.acfg.code.temp,
-                cfg=agent_instance.cfg
-            )
-            code = extract_code(completion_text)
-            nl_text = extract_text_up_to_code(completion_text)
-
-            if code:
-                return nl_text, code
-
-            logger.debug("Extraction retry for MetaAgent merge...")
-        logger.warning("Code extraction failed after retries for MetaAgent merge")
-        raise ValueError("Code extraction failed after retries for MetaAgent merge")
-
-    def _build_merge_prompt(
-        self,
-        task_desc: str,
-        data_preview_str: str,
-        step_results: List[Dict[str, str]],
-        prompt_base: Dict[str, Any],
-        agent_instance,
-        context: StepwiseContext,
-        ) -> Tuple[str, str]:
-        introduction = (
-            "You are a Kaggle grandmaster attending a competition, an expert in writing clean, efficient, and competition-winning Python code for ML tasks. "
-            "You have received code snippets from a team of specialized agents, each focusing on a specific part of the ML pipeline. "
-            "Your critical task is to intelligently merge these partial scripts into a single, cohesive, and fully runnable Python script."
-        )
-
-        steps_summary = []
-        for i, result in enumerate(step_results, 1):
-            steps_summary.append(f"""
+def merge_prompt(prompt_base: Dict[str, Any], data_preview: str, step_results: List[Dict[str, str]], memory: str) -> str:
+    steps_summary = "".join(f"""
         ### Step {i}: {result['name']}
         **Plan:** {result['plan']}
         **Code:**
         {wrap_code(result['code'])}
-        """)
-
-        prompt_instructions = prompt_base["Instructions"].copy()
-
-        prompt_instructions["Response format"] = (
-            "Your response should be a brief summary (2-3 sentences) of how you merged the steps, "
-            "followed by a single markdown code block (wrapped in ```) containing the complete merged code. "
-            "There should be no additional headings or text in your response."
-        )
-
-        prompt_instructions["Merge guidelines"] = [
-            "- Combine all code sections into a single, runnable Python script",
-            "- CRITICAL: You are a MERGER, not a designer. Faithfully integrate the code from all steps. Do NOT introduce new models, algorithms, or approaches that were not in the original steps.",
-            "- Ensure variable names are consistent across steps",
-            "- Remove duplicate imports and definitions",
-            "- Resolve conflicts between steps by following the earlier step's design (e.g., model_design defines the model, training_evaluation trains it)",
-            "- Ensure the execution flow is logical: data processing & feature engineering -> model design -> training & evaluation",
-            "- Make sure the final code prints validation metric (must match task's Evaluation section) and saves submission.csv",
-            "- The code should be a single-file Python program that can be executed as-is",
-            "- Assume previous steps have NOT been executed; do not skip execution steps and only read files or outputs.",
-            "- All parts must work together seamlessly",
-        ]
-
-        prompt: Dict[str, Any] = {
-            "Introduction": introduction,
-            "Task description": task_desc,
-            "Memory": prompt_base.get("Memory", context.memory if context.memory else ""),
-            "Data preview": data_preview_str,
-            "Step results": "".join(steps_summary),
-            "Instructions": prompt_instructions,
-        }
-
-        if context.stage == "improve":
-            if "Previous solution" in prompt_base:
-                prompt["Previous solution"] = prompt_base["Previous solution"]
-            elif context.previous_code:
-                prompt["Previous solution"] = {
-                    "Code": wrap_code(context.previous_code),
-                }
-
-        instructions = f"\n# Instructions\n\n"
-        instructions += compile_prompt_to_md(prompt["Instructions"], 2)
-
-        memory_section = ""
-        if prompt.get("Memory", "").strip():
-            if context.stage == "improve":
-                memory_section = f"\n# Memory\nBelow is a record of previous improvement attempts and their outcomes:\n {prompt['Memory']}\n"
-            else:
-                memory_section = f"\n# Memory\nBelow is a record of previous solution attempts and their outcomes:\n {prompt['Memory']}\n"
-
-        okay_text = "Let me approach this systematically.\nFirst, I'll examine the dataset:"
-
-        if context.stage == "improve":
-            if context.previous_code:
-                previous_code_wrapped = wrap_code(context.previous_code)
-                execution_output_wrapped = wrap_code(context.execution_output, lang="") if context.execution_output else "(No execution output available)"
-                assistant_suffix = (
-                    f"\nRegarding this task, I previously made attempts with the following code:\n{previous_code_wrapped}\n"
-                    f"The execution of this code yielded the following results:\n{execution_output_wrapped}\n"
-                    f"I believe that there is likely still room for optimization based on this code, and perhaps some aspects could be further refined and improved to enhance its performance."
-                )
-            else:
-                assistant_suffix = ""
-        else:
-            memory_section = f"# Memory\nBelow is a record of previous solution attempts and their outcomes:\n {prompt['Memory']}"
-            okay_text = "Let me approach this systematically.\nFirst, I'll examine the dataset:"
-            assistant_suffix = ""
-
-        user_prompt = (
-            f"\n# Task description\n{prompt['Task description']}\n\n"
-            f"{memory_section}\n\n"
-            f"# Step results\n{prompt['Step results']}\n\n"
-            f"{instructions}"
-        )
-        return f"{introduction}\n\n{user_prompt}\n\n{okay_text}\n{prompt['Data preview']}{assistant_suffix}"
-
-
-    def _simple_concat(self, step_results: List[Dict[str, str]]) -> str:
-        code_parts = []
-        for result in step_results:
-            code_parts.append(f"# Step: {result['name']}\n{result['code']}\n")
-        return "\n".join(code_parts)
+        """ for i, result in enumerate(step_results, 1))
+    instructions = dict(prompt_base["Instructions"])
+    instructions["Response format"] = (
+        "Your response should be a brief summary (2-3 sentences) of how you merged the steps, "
+        "followed by a single markdown code block (wrapped in ```) containing the complete merged code. "
+        "There should be no additional headings or text in your response."
+    )
+    instructions["Merge guidelines"] = _MERGE_GUIDELINES
+    user_prompt = (
+        f"\n# Task description\n{prompt_base['Task description']}\n\n"
+        f"{memory_md(memory, records='solution attempts and their outcomes')}\n"
+        f"# Step results\n{steps_summary}\n\n"
+        f"{instructions_md(instructions)}"
+    )
+    return f"{_MERGE_INTRODUCTION}\n\n{user_prompt}\n\n{opener(data_preview)}"
 
 
 def create_default_step_agents() -> List[StepAgent]:
@@ -460,48 +182,23 @@ def stepwise_plan_and_code_query(
     prompt_base: Dict[str, Any],
     data_preview: str,
     context: Dict[str, Any],
-    ) -> Tuple[str, str]:
+) -> Tuple[str, str]:
+    """Draft a solution step by step, then merge the steps; raises ValueError if any code extraction fails."""
     logger.info("Using stepwise generation route.")
-
-    stepwise_context = StepwiseContext(
-        stage=context.get("stage", "draft"),
-        memory=context.get("memory", ""),
-        previous_code=context.get("previous_code", ""),
-        execution_output=context.get("execution_output", ""),
-    )
+    memory = prompt_base.get("Memory", context.get("memory", ""))
+    use_pretrain = (getattr(agent_instance, "use_coldstart", False)
+                    and getattr(agent_instance, "coldstart_description", "None model") != "None model")
 
     step_agents = create_default_step_agents()
-    meta_agent = MetaAgent()
-
     step_results: List[Dict[str, str]] = []
-    for idx, agent in enumerate(step_agents, 1):
-        logger.info(f"Step {idx}/{len(step_agents)}: {agent.name}")
-
-        plan, code = agent.generate(
-            task_desc=prompt_base["Task description"],
-            data_preview=data_preview,
-            previous_steps=step_results,
-            prompt_base=prompt_base,
-            agent_instance=agent_instance,
-            context=stepwise_context,
-        )
-
-        step_results.append({
-            "name": agent.name,
-            "plan": plan,
-            "code": code,
-        })
+    for idx, step in enumerate(step_agents, 1):
+        logger.info(f"Step {idx}/{len(step_agents)}: {step.name}")
+        prompt = step.prompt(prompt_base, data_preview, step_results, use_pretrain, memory)
+        plan, code = plan_and_code_query(agent_instance, prompt, role="coder")
+        step_results.append({"name": step.name, "plan": plan, "code": code})
 
     logger.info("Merging all steps...")
-    final_plan, final_code = meta_agent.merge(
-        task_desc=prompt_base["Task description"],
-        data_preview_str=data_preview,
-        step_results=step_results,
-        prompt_base=prompt_base,
-        agent_instance=agent_instance,
-        context=stepwise_context,
-    )
-
+    plan, code = plan_and_code_query(agent_instance, merge_prompt(prompt_base, data_preview, step_results, memory),
+                                     role="coder")
     logger.info("Stepwise generation completed.")
-
-    return final_plan, final_code
+    return plan, code

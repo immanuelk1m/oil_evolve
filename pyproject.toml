@@ -1,0 +1,55 @@
+[project]
+name = "mlevolve-harf"
+version = "0.1.0"
+description = "MLEvolve search over the HARF oil forecaster (zero-shot Chronos-2 + causal retrieval), on CUDA GPUs"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    # forecasting stack, pinned to the versions verified on 2x RTX A5000 (CUDA 12.6 driver)
+    "torch==2.14.1",
+    "chronos-forecasting==2.2.2",
+    "transformers==4.57.6",
+    "accelerate==1.16.0",
+    "numpy==2.5.5",
+    "pandas==3.1.2",
+    "scipy==1.18.1",
+    "scikit-learn==1.9.1",
+    # search framework (exact versions in uv.lock)
+    "omegaconf",
+    "pyyaml",
+    "dataclasses-json",
+    "rich",
+    "humanize",
+    "shutup",
+    "coolname",
+    "jsonschema",
+    "genson",
+    "black",
+    "rank-bm25",
+    "sentence-transformers",
+    "faiss-cpu",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+# The driver supports CUDA 12.6; PyPI's default torch wheels need a newer driver and would silently fall back
+# to CPU (what happened to the original paper run), so torch comes from the cu126 index.
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+
+# Only harf_runtime is packaged (installed editable by `uv sync`), so candidate solutions, which run with the
+# venv's python from the run workspace, can `import harf_runtime`. The framework itself runs from this folder.
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["harf_runtime"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

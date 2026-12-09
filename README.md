@@ -131,6 +131,20 @@ MLEvolve powers the **coding and algorithm optimization** module within the [Int
 
 
 
+## HARF crude-oil task (this checkout)
+
+```bash
+uv sync                                   # .venv from pyproject.toml / uv.lock (torch cu126, chronos-forecasting)
+bash run_harf_evolve.sh --smoke           # 5-step run; `bash run_harf_evolve.sh` for the full 100 steps
+harf                                      # TUI: experiment history / live run
+```
+
+- `harf_runtime/` is the fixed infrastructure every candidate imports: data loading, Chronos-2 (float32, one
+  process per CUDA GPU, never CPU), per-origin parallel input building, and the submission/score (`finish`).
+  Candidates only evolve features, retrieval and context frames (`build_inputs`); the validator enforces this.
+- Task constants and guardrails live in `harf_runtime/constants.py` (shared by the validator, prompts and TUI).
+- The `requirements_*.txt` files below are upstream's generic MLE-bench lists; the HARF setup uses `uv sync`.
+
 ## Setup
 
 **1. Prepare mle-bench** — Install [mle-bench](https://github.com/openai/mle-bench) and download the dataset following its instructions.

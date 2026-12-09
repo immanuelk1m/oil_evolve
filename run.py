@@ -1,26 +1,35 @@
+import ast
 import os
+import shutil
 import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from agents.draft_agent import plan_initial_draft
+from agents import draft_agent
 from engine.agent_search import AgentSearch as Agent
 from engine.executor import Interpreter
 from engine.search_node import Journal
 from omegaconf import OmegaConf
 from rich.status import Status
 from config import load_task_desc, prep_agent_workspace, save_run, load_cfg
+from engine import solution_manager
+from utils.serialize import load_json
 from utils.visualization import journal_to_string_tree
 from utils.seed import set_global_seed
 from engine.coldstart import build_guidance_description
 from utils.logging_config import setup_logging
-import torch
+from llm import is_provider_error, provider_unblock_at
 
+PROVIDER_BACKOFF_BASE = 30.0   # seconds; doubles per consecutive provider failure
+PROVIDER_BACKOFF_MAX = 900.0
 
 
 def run():
     workspace_record = os.environ.pop("MLEVOLVE_WORKSPACE_RECORD", None)
     cfg = load_cfg()
     if cfg.torch_hub_dir:
+        import torch  # only for the hub cache; candidates import torch in their own processes
+
         torch.hub.set_dir(cfg.torch_hub_dir)
     set_global_seed(cfg.agent.seed)
     logger = setup_logging(cfg)
@@ -38,12 +47,18 @@ def run():
     if workspace_record:
         Path(workspace_record).write_text(f"{cfg.workspace_dir}\n", encoding="utf-8")
 
+    resume_dir = Path(str(cfg.resume_from)).resolve() if cfg.get("resume_from") else None
+    if resume_dir:
+        copy_resume_workspace(resume_dir, cfg.workspace_dir, logger)
+
     journal = Journal()
     agent = Agent(
         task_desc=task_desc,
         cfg=cfg,
         journal=journal,
     )
+    if resume_dir:
+        resume_agent(agent, cfg, resume_dir, logger)
 
     interpreter = Interpreter(
         cfg.workspace_dir, **OmegaConf.to_container(cfg.exec), cfg=cfg  # type: ignore
@@ -61,12 +76,12 @@ def run():
         if node:
             logger.info(f"[step_task] Processing node: {node.id}")
         else:
-            logger.info(f"[step_task] Processing virtual root node.")
+            logger.info("[step_task] Processing virtual root node.")
         return agent.step(exec_callback=exec_callback, node=node)
 
     max_workers = interpreter.max_parallel_run
     total_steps = cfg.agent.steps
-    initial_draft_count = min(cfg.agent.initial_drafts, cfg.agent.search.num_drafts, total_steps)
+    initial_draft_count = 0 if resume_dir else min(cfg.agent.initial_drafts, cfg.agent.search.num_drafts, total_steps)
     logger.info("Execution workers: %d. Initial drafts: %d.", max_workers, initial_draft_count)
 
     executor = ThreadPoolExecutor(max_workers=max_workers)
@@ -74,14 +89,13 @@ def run():
     interrupted = False
     try:
         pending = set()
-        completed = 0
+        completed = len(agent.journal) - 1
         initial_results = []
         if initial_draft_count > 0:
             agent.update_data_preview()
-            agent.search_start_time = time.time()
             completed, initial_results = run_initial_drafts(
                 agent, cfg, initial_draft_count, draft_workers, executor,
-                exec_callback, pending, logger,
+                exec_callback, pending, logger, expand=step_task, max_workers=max_workers,
             )
 
         slots = min(max_workers, total_steps - completed) - len(pending)
@@ -89,29 +103,7 @@ def run():
             node = initial_results[slot] if slot < len(initial_results) else None
             pending.add(executor.submit(step_task, node))
 
-        while completed < total_steps and pending:
-            done, pending = wait(pending, return_when=FIRST_COMPLETED, timeout=1.0)
-            next_nodes = []
-            for future in done:
-                try:
-                    node = future.result()
-                except Exception:
-                    logger.exception("Search step failed")
-                    next_nodes.append(None)
-                    continue
-                if node is None:
-                    logger.info("No available search node")
-                else:
-                    next_nodes.append(node)
-
-            if done:
-                completed = save_progress(agent, cfg)
-                capacity = min(max_workers, total_steps - completed) - len(pending)
-                for node in next_nodes[:max(0, capacity)]:
-                    pending.add(executor.submit(step_task, node))
-                logger.info("Progress: %d/%d steps completed, %d tasks running", completed, total_steps, len(pending))
-                if completed == total_steps:
-                    logger.info(journal_to_string_tree(journal))
+        search_loop(agent, cfg, executor, step_task, pending, completed, total_steps, max_workers, logger)
     except KeyboardInterrupt:
         interrupted = True
         logger.info("KeyboardInterrupt received, terminating subprocesses")
@@ -121,28 +113,178 @@ def run():
         draft_workers.shutdown(wait=not interrupted, cancel_futures=interrupted)
         executor.shutdown(wait=not interrupted, cancel_futures=interrupted)
 
-    interpreter.cleanup_session(-1)
 
 
-def save_progress(agent, cfg):
+RESUME_WORKSPACE_DIRS = ("submission", "best_solution", "best_submission", "top_solution", "global_memory")
+
+
+def copy_resume_workspace(resume_dir: Path, workspace_dir: Path, logger) -> None:
+    """Carry prior submissions / best / top-K / memory into the new run's workspace."""
+    for name in RESUME_WORKSPACE_DIRS:
+        src = resume_dir / "workspace" / name
+        if src.is_dir():
+            shutil.copytree(src, Path(workspace_dir) / name, dirs_exist_ok=True)
+    logger.info("[resume] copied prior workspace artifacts from %s", resume_dir)
+
+
+def resume_agent(agent, cfg, resume_dir: Path, logger) -> None:
+    """Load a prior run's journal and rebuild the search state derived from it.
+
+    `agent.steps` becomes the number of ADDITIONAL steps; the total is prior + additional
+    so step-progress gates (fusion window, late backprop) continue from where the run stopped.
+    """
+    journal = load_json(resume_dir / "logs" / "journal.json", Journal)
+    root = journal.nodes[0]
+    if root.stage != "root":
+        raise ValueError(f"{resume_dir}: journal.nodes[0] is not the virtual root")
+    agent.journal = journal
+    agent.virtual_root = root
+
+    for n in journal.nodes:
+        n.lock = False                               # selection locks are per-process
+        n.expected_child_count = len(n.children)     # drop children that were in flight at shutdown
+
+    for n in journal.nodes[1:]:
+        bid = n.branch_id
+        if bid is not None:
+            agent.branch_all_nodes.setdefault(bid, []).append(n)
+            agent.branch_successful_nodes.setdefault(bid, [])
+            agent.branch_node_count[bid] = agent.branch_node_count.get(bid, 0) + 1
+            if not n.execution_skipped and n.is_buggy is False and n.metric is not None and n.metric.value is not None:
+                agent.branch_successful_nodes[bid].append(n)
+        if n.feasible and not n.is_duplicate and n.is_valid and n.is_buggy is False:
+            solution_manager.update_top_candidates(agent, n)
+    branch_ids = [b for b in agent.branch_all_nodes]
+    agent.next_branch_id = max(branch_ids, default=0) + 1
+    agent.seen_code_hashes = {n.code_hash for n in journal.nodes if n.code_hash}
+    agent.seen_pred_hashes = {n.pred_hash for n in journal.nodes if n.pred_hash}
+    agent.fusion_draft_count = sum(1 for n in journal.nodes if n.stage == "fusion_draft")
+    agent.best_node = journal.get_best_node()
+
+    prior = len(journal) - 1
+    cfg.agent.steps = prior + int(cfg.agent.steps)
+    agent.current_step = prior
+    best = agent.best_node
+    logger.info(
+        "[resume] %s: %d prior nodes, %d branches, best=%s (%s); running to step %d",
+        resume_dir, prior, len(branch_ids), best.metric.value if best else None,
+        best.id if best else None, cfg.agent.steps,
+    )
+
+
+def search_loop(agent, cfg, executor, step_task, pending, completed, total_steps, max_workers, logger):
+    """Main search loop.
+
+    Provider (LLM CLI) failures are counted apart from other step failures and are NOT
+    resubmitted immediately: they wait for a shared, exponentially growing cooldown (or the
+    earliest provider reset when every backend is blocked) so a quota outage cannot spin
+    the search loop with zero new nodes.
+    """
+    journal = agent.journal
+    provider_failures = other_failures = consecutive_provider = deferred = 0
+    resume_at = 0.0
+    while completed < total_steps and (pending or deferred):
+        if not pending:  # everything deferred: one interruptible sleep until the cooldown ends
+            time.sleep(max(0.0, resume_at - time.time()))
+        done, pending = wait(pending, return_when=FIRST_COMPLETED, timeout=1.0)
+        next_nodes = []
+        for future in done:
+            try:
+                node = future.result()
+            except Exception as exc:
+                if is_provider_error(exc):
+                    provider_failures += 1
+                    consecutive_provider += 1
+                    deferred += 1
+                    backoff = min(PROVIDER_BACKOFF_MAX, PROVIDER_BACKOFF_BASE * 2 ** (consecutive_provider - 1))
+                    resume_at = max(resume_at, time.time() + backoff, provider_unblock_at())
+                    logger.warning(
+                        "Search step failed: LLM provider error (consecutive=%d); resubmit deferred %.0fs: %s",
+                        consecutive_provider, resume_at - time.time(), exc,
+                    )
+                else:
+                    other_failures += 1
+                    logger.exception("Search step failed")
+                    next_nodes.append(None)
+                continue
+            consecutive_provider = 0
+            if node is None:
+                logger.info("No available search node")
+            else:
+                next_nodes.append(node)
+
+        if deferred and time.time() >= resume_at:
+            next_nodes.extend([None] * deferred)
+            deferred = 0
+
+        if done or next_nodes:
+            completed = save_progress(agent, cfg)
+            capacity = max(0, min(max_workers, total_steps - completed) - len(pending))
+            for node in next_nodes[:capacity]:
+                pending.add(executor.submit(step_task, node))
+            buggy_nodes = sum(1 for n in journal.nodes if n.is_buggy)
+            logger.info(
+                "Progress: %d/%d steps completed, %d tasks running | provider_failures=%d "
+                "(consecutive=%d, deferred=%d) other_step_failures=%d buggy_nodes=%d",
+                completed, total_steps, len(pending), provider_failures,
+                consecutive_provider, deferred, other_failures, buggy_nodes,
+            )
+            if completed == total_steps:
+                logger.info(journal_to_string_tree(journal))
+    return {"provider_failures": provider_failures, "other_failures": other_failures}
+
+
+def save_progress(agent, cfg) -> int:
+    """Write the journal; returns (and records on the agent) the number of completed steps."""
     with agent.journal_lock:
         save_run(cfg, agent.journal)
-        return len(agent.journal) - 1
+        agent.current_step = len(agent.journal) - 1
+        return agent.current_step
 
 
-def run_initial_drafts(agent, cfg, count, draft_workers, executor, exec_callback, executions, logger):
-    """Schedule plans in order, and let each completed plan enter the coding pool."""
-    next_index = 1
+def _seed_plan(init_path) -> str:
+    """Describe the seed from its own module docstring (never hard-coded hyperparameters)."""
+    try:
+        doc = ast.get_docstring(ast.parse(Path(init_path).read_text(encoding="utf-8"))) or ""
+    except (OSError, SyntaxError, ValueError):
+        doc = ""
+    name = Path(init_path).name
+    return f"Seed solution {name}: {doc.strip()[:1500]}" if doc.strip() else f"Seed solution {name} (verified baseline)."
+
+
+def run_initial_drafts(agent, cfg, count, draft_workers, executor, exec_callback, executions, logger,
+                       expand=None, max_workers=0):
+    """Schedule seed init_solution (if enabled) plus diverse LLM drafts into the execution pool."""
     plans = []
-    planning = draft_workers.submit(plan_initial_draft, agent, ())
     coding = {}
     completed = 0
     results = []
+    remaining_llm_drafts = count
 
-    while planning is not None or coding:
+    init_cfg = getattr(cfg, "init_solution", None)
+    init_path = getattr(init_cfg, "path", "") if (init_cfg and getattr(init_cfg, "use", False)) else ""
+    if init_path and Path(init_path).is_file() and remaining_llm_drafts > 0:
+        seed_node = draft_agent.run(agent, init_solution_path=init_path)
+        seed_node.pending_execution = True
+        seed_node.lock = True
+        plans.append(_seed_plan(init_path))
+        executions.add(executor.submit(agent.execute_deferred_node, seed_node, exec_callback))
+        logger.info("Seed baseline draft submitted for execution: node %s (%s)", seed_node.id, init_path)
+        remaining_llm_drafts -= 1
+
+    def plan_next(index: int):
+        """Plan draft `index` (seeing every plan so far, for diversity), or None once all are planned."""
+        return draft_workers.submit(plan_initial_draft, agent, tuple(plans)) if index <= remaining_llm_drafts else None
+
+    next_index = 1
+    planning = plan_next(next_index)
+
+    while planning is not None or coding or (remaining_llm_drafts == 0 and executions):
         active = set(coding) | executions
         if planning is not None:
             active.add(planning)
+        if not active:
+            break
         done, _ = wait(active, return_when=FIRST_COMPLETED, timeout=1.0)
 
         if planning in done:
@@ -157,10 +299,7 @@ def run_initial_drafts(agent, cfg, count, draft_workers, executor, exec_callback
                 logger.info("Initial draft %d plan ready, code generation submitted", next_index)
 
             next_index += 1
-            planning = (
-                draft_workers.submit(plan_initial_draft, agent, tuple(plans))
-                if next_index <= count else None
-            )
+            planning = plan_next(next_index)
 
         for future in done:
             if future in coding:
@@ -173,15 +312,28 @@ def run_initial_drafts(agent, cfg, count, draft_workers, executor, exec_callback
                 agent.register_initial_draft(node, prompt)
                 executions.add(executor.submit(agent.execute_deferred_node, node, exec_callback))
                 logger.info("Initial draft %d code reviewed, execution submitted for node %s", index, node.id)
-            else:
+            elif future in executions:
                 executions.remove(future)
                 try:
-                    results.append(future.result())
+                    node = future.result()
                 except Exception:
-                    logger.exception("Initial draft execution failed")
+                    logger.exception("Initial-phase task failed")
+                else:
+                    # Early expansion: a finished node (e.g. the seed) starts searching on an idle
+                    # worker instead of idling until the remaining drafts are planned and coded.
+                    # Root is never expanded here: root selection could add drafts beyond the plan.
+                    drafts_in_flight = planning is not None or bool(coding)
+                    if (expand is not None and drafts_in_flight and node is not None
+                            and node is not agent.virtual_root and len(executions) < max_workers):
+                        executions.add(executor.submit(expand, node))
+                        logger.info("Early expansion of node %s while initial drafts are still in flight", node.id)
+                    else:
+                        results.append(node)
                 completed = save_progress(agent, cfg)
+        if planning is None and not coding and len(results) >= count:
+            break
 
-    agent.current_step = len(agent.journal)
+    agent.current_step = completed
     return completed, results
 
 
