@@ -1,8 +1,9 @@
 # ============================================================
 #  Data & paths (HARF Pure Zero-Shot Chronos-2 + Retrieval)
 # ============================================================
-data_dir: harf_task/data
-desc_file: harf_task/description.md
+source_data_dir: harf_task/data14   # dt + the 14 allowed variables, all dates; opened whole only by the sealed evaluation
+data_dir: harf_task/data14          # the fair pipeline replaces it with the run's own splits/val52
+desc_file: harf_task/description_fair.md
 goal: null
 eval: null
 exp_name: harf_chronos2
@@ -22,13 +23,43 @@ cpu_number: 24
 torch_hub_dir: ""
 pretrain_model_dir: ""
 
-# Resume: path to a prior run dir (runs/<exp_name>). agent.steps then means ADDITIONAL steps.
+# Resume: path to a prior run dir (runs/<exp_name>), continued as a new run. agent.steps then means ADDITIONAL steps.
+# The fair pipeline only resumes fair runs: an older run's tree was selected on the evaluation period.
 resume_from: null
 
-# Seed baseline HARF solution
+# Continue a run in place from the stage it stopped at (same folder, its own command line): runs/<exp_name>
+resume_run: null
+
+# Solutions added on resume_from, each as a new branch under the given node id, and made the champion
+# (skipped once that id is in the journal).
+resume_seeds: {}
+
+# Seed solution of a new run: the paper baseline in PARAMS + HPO_SPACE form
 init_solution:
   use: True
-  path: harf_task/seed_harf_baseline.py
+  path: harf_task/seed_harf_fair_baseline.py
+  node_id: fair_base
+
+# ============================================================
+#  Fair pipeline (pipeline.py; run.py runs it too):
+#  0 split & seal -> 1 evolution on val52 -> 2 HPO on val52 -> 3 sealed evaluation -> 4 leaderboard
+# ============================================================
+pipeline:
+  fair_val52_only: True             # Stage 0 physically cuts the input at the evaluation boundary
+  validation_mode: nested_val260    # nested_val260 or val52
+  lineage_audit: True               # Verify the adopted lineage before HPO
+  require_hpo_contract: True        # the AST guard enforces PARAMS + HPO_SPACE
+  auto_run_post_stages: True        # False: evolution only (nothing after it is opened)
+  auto_hpo: True                    # Stage 2 after evolution
+  auto_eval: True                   # Stage 3 after HPO: opens the sealed evaluation, once per run
+  update_leaderboard: True          # Stage 4: add the run to leaderboard_path (the single HARF board)
+  leaderboard_path: /home/t-lab01/myoil/harf/out/harf_hpo/leaderboard.csv
+  myoil_out_dir: /home/t-lab01/myoil/harf/out
+  hpo_trials: 100                   # COMPLETE trials, as the baselines' HPO
+  hpo_max_attempts: 200
+  hpo_seed: 0
+  hpo_slots: 2                      # runs at once, one GPU each
+  eval_causal_spot_check: True
 
 # ============================================================
 #  Code execution
@@ -44,68 +75,80 @@ agent:
 
   # --- Basic run params ---
   steps: 100
-  initial_drafts: 4
+  initial_drafts: 1                 # the seed only (search.anchor: no from-scratch branches)
   seed: 42
 
-  # --- Per-role CLI models (agy -p / claude -p / codex exec) ---
+  # --- Per-role CLI models (agy -p / claude -p / codex exec): Dual-Engine routing table ---
+  # Mode 1 (steady): Neon analyses, Opus implements. Mode 2 (stalled, search.tournament): Neon brief -> Astra
+  # specification (no code) -> Neon audit -> Opus implements. No role has `sub:`: the fair pipeline runs every CLI
+  # without tools (MLEVOLVE_ISOLATED_CLI=1), which blocks the agentic shell. Effort caps: llm/cli_backend.py.
   models:
-    # 1. 전략 · 탐색 (호출 적음, 깊이 중요 -> high 집중)
-    draft:
-      model: gemini-4-neon
-      effort: high
-      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
+    # ① Lead planner of both modes (plan JSON incl. `mode` -> coder_<mode>)
+    planner:   {model: gemini-4-neon, effort: high}
+    improve:   {model: gpt-6.3-astra, effort: high}
+    evolution: {model: gpt-6.3-astra, effort: high}
+    draft:     {model: gpt-6.3-astra, effort: high}
 
-    planner:
-      model: gemini-4-neon
-      effort: high
-      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
+    # ② Mode 2 breakthrough specifications (no code; audited by planner)
+    hillclimb_astra: {model: gpt-6.3-astra, effort: high}
+    moonshot_plan:   {model: gpt-6.3-astra, effort: high}
 
-    evolution:
-      model: gemini-4-neon
-      effort: high
-      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
+    # ③ Coders (implement the plan within the PARAMS + HPO_SPACE contract)
+    coder:                  {model: claude-opus-5-5, effort: medium}   # default / unmapped coder calls
+    coder_draft:            {model: claude-opus-5-5, effort: high}
+    coder_hillclimb:        {model: claude-opus-5-5, effort: high}
+    coder_explore:          {model: claude-opus-5-5, effort: high}
+    coder_surgical:         {model: claude-opus-5-5, effort: medium}
+    coder_surgical_complex: {model: claude-opus-5-5, effort: high}
+    coder_light:            {model: claude-sonnet-5-5, effort: high}
+    coder_light_short:      {model: claude-sonnet-5-5, effort: high}
 
-    fusion:
-      model: gemini-4-neon
-      effort: high
-      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
+    # ④ Fusion / global aggregation: Neon diagnosis -> Opus implementation
+    fusion:           {model: gemini-4-neon, effort: high}
+    aggregation_plan: {model: gemini-4-neon, effort: high}
+    coder_fusion:     {model: claude-opus-5-5, effort: high}
+    aggregation:      {model: claude-opus-5-5, effort: high}
 
-    aggregation:
-      model: claude-opus-5-5
-      effort: high
+    # ⑤ Debug
+    debug:   {model: claude-opus-5-5, effort: high}
+    debug_1: {model: claude-opus-5-5, effort: high}
+    debug_2: {model: claude-opus-5-5, effort: high}
+    debug_3: {model: claude-opus-5-5, effort: high}
 
-    # 2. 코드 구현 · 수정 (호출 많음, Diff 정확도 중요 -> Sonnet 통일)
-    coder:
-      model: claude-sonnet-5-5
-      effort: medium
+    # ⑥ Read-only leakage & code review gate, engine-forced (raw code + diff, no plan)
+    code_review:  {model: gpt-6.3-astra, effort: high}
+    data_leakage: {model: gpt-6.3-astra, effort: high}
 
-    improve:
-      model: gemini-4-neon
-      effort: medium
-      workers: {model: gpt-6.2-astra, effort: medium, n: 3}  # codex idea workers -> lead synthesizes
-
-    debug:
-      model: claude-sonnet-5-5
-      effort: medium
-
-    # 3. 검증 · 파싱 (매 스텝 호출 -> 교차 검증 + 지연 최소화)
-    code_review:
-      model: claude-sonnet-5-5
-      effort: medium
-
-    data_leakage:
-      model: gpt-6.2-sol
-      effort: medium
-
-    result_parse:
-      model: claude-sonnet-5-5
-      effort: medium
+    # ⑦ Result parse / regime slicing / memory tags
+    result_parse: {model: claude-sonnet-5-5, effort: high}
 
   # --- Submission & leakage check ---
   check_data_leakage: True
-  leakage_audit_on_new_best: True   # Always cross-audit every new best with gpt-6.2-sol
+  leakage_audit_on_new_best: True   # Always cross-audit every new best
   leakage_max_threshold: 0.999
-  leakage_min_threshold: 3.90       # Audit any suspiciously low oil MAE (< 3.90 vs 4.146 baseline)
+  leakage_min_ratio: 0.75           # Audit any suspiciously low MAE (below this share of the seed's val52 MAE)
+
+  # --- Adoption gate: a node replaces the champion only when its ablation is clear (engine/ablation_gate.py) ---
+  ablation_gate:
+    use: True
+    min_prob: 0.75                  # Block bootstrap P(better) on the adoption window
+    tolerance: 1.02                 # RMSE / Calm / Volatile metrics vs the reference in each window
+    penalty: 0.02                   # Unclear node receives the champion's score plus this penalty
+    reference: fair_base            # node whose metrics bound the tolerance check (the seed)
+    # Provisional candidates: not adopted, but better than the champion. The search builds on them and the
+    # accumulated change is judged against the champion (one step rarely clears min_prob in 52 origins).
+    provisional_prob: 0.55          # P(better) on val52
+    max_provisional: 3
+    provisional_patience: 6         # children without a step up before a provisional node is retired
+    near_margin: 0.03               # feasible nodes this close behind the champion get a P(better) note
+    min_window_prob: 0.55
+    max_rank_degradation: 0.50
+    max_window_rank_gap: 1.00
+    remove_tolerance: 1.005
+    complexity_prob_per_param: 0.02
+    complexity_prob_per_branch: 0.01
+    jackknife_drop_k: 2
+    nested_hpo_probe_trials: 12      # Includes the default configuration
 
   # --- Code gen mode ---
   use_diff_mode: True
@@ -114,12 +157,12 @@ agent:
   # --- Triggered-action master switches ---
   use_evolution: True
   use_fusion: True                  # Single-pipeline architectural synthesis (NO ensembling)
-  use_aggregation: True             # Single-pipeline synthesis by claude-opus-5-5 (NO ensembling)
+  use_aggregation: False            # no new branches: the search is anchored on the champion (search.anchor)
 
   # --- Branch strategy ---
   fusion_vs_evolution_prob: 0.3
   branch_fusion_trigger_prob: 1.0
-  max_fusion_drafts: 2
+  max_fusion_drafts: 0
 
   # --- Global memory (strictly local sentence-transformers + FAISS) ---
   use_global_memory: True
@@ -133,14 +176,37 @@ agent:
   search:
     parallel_search_num: 4          # 4 parallel workers; each one runs Chronos-2 on both GPUs
 
-    # Node expansion limits (Seed + 3 seed-anchored single-axis branches = 4 total)
-    num_drafts: 4
+    # Champion-anchored search: a branch started from an LLM draft cannot catch up with the seed's line within the
+    # budget (2026-12-10: 60 of 100 steps went to 7 such branches, none produced a feasible node).
+    anchor:
+      use: True
+      frontier_prob: 0.85           # steps that expand the champion or a provisional node directly
+      champion_min_prob: 0.3        # of those, the champion's share while provisional nodes exist
+      dead_branch_nodes: 8          # a branch this large with no feasible node is closed
+      dead_branch_margin: 0.10      # so is a branch whose best Full MAE trails the champion by more
+      reward_margin: 0.05           # infeasible nodes further behind earn no credit for beating their parent
+    # After this many steps with no adoption and no stronger provisional node, steps on the champion's branch
+    # are split: larger coordinated change (plan mode hillclimb, Opus xhigh) / combine near-misses / default.
+    escalate_after: 20
+    escalate_hillclimb_prob: 0.5
+    escalate_combine_prob: 0.25
+
+    # Mode 2: after plateau_steps without progress, 2 orthodox + 1 moonshot candidates on the champion run in
+    # parallel; an adoption returns to Mode 1 at once, a round without one waits cooldown_steps before the next.
+    tournament:
+      use: True
+      plateau_steps: 6
+      cooldown_steps: 3
+      use_fusion_after_moonshot: True
+
+    # Node expansion limits (the seed is the only branch; the anchored search adds no drafts)
+    num_drafts: 1
     num_bugs: 1
     num_improves: 3
     topk_max_improves: 10
 
     # Debug depth (technical execution errors ONLY; guardrail near-misses go to improve)
-    max_debug_depth: 2
+    max_debug_depth: 3               # roles debug_1 -> debug_2 -> debug_3
     back_debug_depth: 1
 
     # Improvement criteria

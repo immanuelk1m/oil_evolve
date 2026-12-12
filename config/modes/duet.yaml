@@ -1,0 +1,51 @@
+# Duet mode: `llm_mode=duet` (or LLM_MODE=duet for run_harf_*.sh).
+# Same roles as claude.yaml, every one answered by Claude Duet through the Drive mailbox (llm/duet_mailbox.py).
+# The empty fallback chain keeps calls off the Claude plan: while Duet does not answer, the search waits.
+# `effort` is only a suggestion in the request text; the model and effort are what Duet is set to.
+
+cli_fallback: ""
+
+agent:
+  models:
+    # ① Strategic planning (plan JSON incl. `mode`)
+    planner:   {model: claude-duet, effort: high, cli: duet}
+    improve:   {model: claude-duet, effort: high, cli: duet}
+    evolution: {model: claude-duet, effort: high, cli: duet}
+    draft:     {model: claude-duet, effort: high, cli: duet}
+
+    # Mode 2 breakthrough specifications
+    hillclimb_astra: {model: claude-duet, effort: xhigh, cli: duet}
+    moonshot_plan:   {model: claude-duet, effort: xhigh, cli: duet}
+
+    # ② Draft coding / ③ hill-climb / ④ structural moonshot
+    coder_draft:     {model: claude-duet, effort: medium, cli: duet}
+    coder_hillclimb: {model: claude-duet, effort: xhigh, cli: duet}
+    coder_explore:   {model: claude-duet, effort: xhigh, cli: duet}
+
+    # ⑤ Precise diff patch
+    coder:                  {model: claude-duet, effort: medium, cli: duet}
+    coder_surgical:         {model: claude-duet, effort: medium, cli: duet}
+    coder_surgical_complex: {model: claude-duet, effort: high, cli: duet}
+
+    # ⑥ Light mutation
+    coder_light:       {model: claude-duet, effort: high, cli: duet}
+    coder_light_short: {model: claude-duet, effort: medium, cli: duet}
+
+    # ⑦ Fusion / aggregation
+    fusion:           {model: claude-duet, effort: high, cli: duet}
+    aggregation_plan: {model: claude-duet, effort: high, cli: duet}
+    coder_fusion:     {model: claude-duet, effort: xhigh, cli: duet}
+    aggregation:      {model: claude-duet, effort: xhigh, cli: duet}
+
+    # ⑧ Debug escalation by attempt
+    debug:   {model: claude-duet, effort: medium, cli: duet}
+    debug_1: {model: claude-duet, effort: medium, cli: duet}
+    debug_2: {model: claude-duet, effort: xhigh, cli: duet}
+    debug_3: {model: claude-duet, effort: high, cli: duet}
+
+    # ⑨ Read-only gates
+    code_review:  {model: claude-duet, effort: high, cli: duet}
+    data_leakage: {model: claude-duet, effort: medium, cli: duet}
+
+    # ⑩ Result parse
+    result_parse: {model: claude-duet, effort: medium, cli: duet}

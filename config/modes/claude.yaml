@@ -1,0 +1,51 @@
+# Claude-only mode: `llm_mode=claude` (or LLM_MODE=claude for run_harf_*.sh).
+# Replaces agent.models wholesale (no agy / codex), and empties the provider fallback chain
+# so a blocked Claude waits for its reset instead of leaking to other providers.
+# The mixed Dual-Engine routing in config.yaml stays the default (llm_mode=mixed).
+
+cli_fallback: ""
+
+agent:
+  models:
+    # ① Strategic planning (plan JSON incl. `mode`)
+    planner:   {model: claude-opus-5-5, effort: high}
+    improve:   {model: claude-opus-5-5, effort: high}
+    evolution: {model: claude-opus-5-5, effort: high}
+    draft:     {model: claude-opus-5-5, effort: high}
+
+    # Mode 2 breakthrough specifications
+    hillclimb_astra: {model: claude-opus-5-5, effort: xhigh}
+    moonshot_plan:   {model: claude-opus-5-5, effort: xhigh}
+
+    # ② Draft coding / ③ hill-climb / ④ structural moonshot
+    coder_draft:     {model: claude-opus-5-5, effort: medium}
+    coder_hillclimb: {model: claude-opus-5-5, effort: xhigh}
+    coder_explore:   {model: claude-opus-5-5, effort: xhigh}
+
+    # ⑤ Precise diff patch
+    coder:                  {model: claude-opus-5-5, effort: medium}
+    coder_surgical:         {model: claude-opus-5-5, effort: medium}
+    coder_surgical_complex: {model: claude-opus-5-5, effort: high}
+
+    # ⑥ Light mutation
+    coder_light:       {model: claude-sonnet-5-5, effort: high}
+    coder_light_short: {model: claude-sonnet-5-5, effort: high}
+
+    # ⑦ Fusion / aggregation: Opus design -> Opus xhigh implementation
+    fusion:           {model: claude-opus-5-5, effort: high}
+    aggregation_plan: {model: claude-opus-5-5, effort: high}
+    coder_fusion:     {model: claude-opus-5-5, effort: xhigh}
+    aggregation:      {model: claude-opus-5-5, effort: xhigh}
+
+    # ⑧ Debug escalation by attempt
+    debug:   {model: claude-sonnet-5-5, effort: high}
+    debug_1: {model: claude-sonnet-5-5, effort: high}
+    debug_2: {model: claude-sonnet-5-5, effort: xhigh}
+    debug_3: {model: claude-opus-5-5, effort: high}
+
+    # ⑨ Read-only gates (Sonnet reviews code mostly written by Opus)
+    code_review:  {model: claude-sonnet-5-5, effort: high}
+    data_leakage: {model: claude-opus-5-5, effort: medium}
+
+    # ⑩ Result parse
+    result_parse: {model: claude-sonnet-5-5, effort: high}
