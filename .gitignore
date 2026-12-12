@@ -83,3 +83,26 @@ evaluate/
 grading_server.output
 CODE_ANALYSIS_REPORT.md
 PROMPT_COMPARISON_REPORT.md
+
+# Local agent state, developer overrides, and lint cache
+/.omx/
+.claude/settings.local.json
+.ruff_cache/
+.env.*
+!.env.example
+!.env.sample
+
+# Rebuild the 14-variable panel with `python -m tools.make_data14`.
+/harf_task/data14/
+# Per-experiment inputs and intermediate results; keep frozen report inputs.
+/252ba364_ablation/data/
+/252ba364_ablation/results/*
+!/252ba364_ablation/results/selection.json
+!/252ba364_ablation/results/search_bwd.json
+!/252ba364_ablation/results/bootstrap_ci.csv
+/0f195409_abulation/results/*
+!/0f195409_abulation/results/baseline.json
+!/0f195409_abulation/results/greedy_accepted.json
+!/0f195409_abulation/results/greedy.csv
+!/0f195409_abulation/results/loo.csv
+!/0f195409_abulation/results/report.json
