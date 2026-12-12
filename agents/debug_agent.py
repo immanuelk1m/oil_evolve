@@ -57,7 +57,17 @@ def _format_debug_memory_guidance(agent, similar_fixes: List[Tuple]) -> str:
     return "\n".join(guidance_parts)
 
 
+DEBUG_ROLES = ("debug_1", "debug_2", "debug_3")  # ⑧ Neon->Sol medium, Neon->Sol xhigh, Opus high
+
+
+def debug_role_for(parent_node: SearchNode) -> str:
+    """Debug attempt n (1-based) = parent's debug depth + 1; attempts past the table reuse the last role."""
+    return DEBUG_ROLES[min(parent_node.debug_depth, len(DEBUG_ROLES) - 1)]
+
+
 def run(agent, parent_node: SearchNode) -> SearchNode:
+    debug_role = debug_role_for(parent_node)
+    logger.info(f"[Debug] node {parent_node.id}: attempt {parent_node.debug_depth + 1}, role={debug_role}")
     debugging_standards = (
         "🔧 Debug SYSTEMATICALLY: Read error → Identify root cause → Apply minimal, targeted fix.\n\n"
         "**Do**: Fix root cause, preserve solution intent, maintain code quality.\n"
@@ -150,7 +160,7 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
         current_introduction = introduction_base + (full_code_requirement if use_full_code_requirement else "")
         user_prompt = f"\n# Task description\n{prompt['Task description']}\n{instructions_with_format}"
         assistant_prefix = f"{opener(agent.data_preview, 'review')}\nThe code that needs fixing:\n{prompt['Previous (buggy) implementation']}\nThe error/issue encountered:\n{prompt['Execution output']}\nAnalyzing the root cause: {parent_node.analysis}\nI'll now fix this issue."
-        return role_prompt(agent, "debug", current_introduction, user_prompt, assistant_prefix)
+        return role_prompt(agent, debug_role, current_introduction, user_prompt, assistant_prefix)
 
     parent_node.add_expected_child_count()
 
@@ -181,7 +191,7 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
                     "Keep SEARCH minimal and ensure every block is complete.\n"
                 )
             last_prompt[0] = build_prompt_complete(instructions)
-            return generate(prompt=last_prompt[0], cfg=agent.cfg, role="debug")
+            return generate(prompt=last_prompt[0], cfg=agent.cfg, role=debug_role)
 
         try:
             patched, applied, _, response = apply_diff_with_retry(
@@ -211,7 +221,7 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
         plan, code = plan_and_code_query(
             agent, prompt_complete, parent_code=parent_node.code,
             retry_note=DIFF_REWRITE_NOTE if agent.acfg.use_diff_mode else "",
-            role="debug",
+            role=debug_role,
         )
 
     return make_child(agent, parent_node, "debug", plan, code, prompt_complete)

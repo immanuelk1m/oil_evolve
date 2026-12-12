@@ -47,9 +47,11 @@ def diff_generate_and_apply(
     max_diff_retries: int = 3,
     role: str = "coder",
 ) -> Tuple[str, str]:
-    model_name = resolve_role_config(agent_instance.cfg, role)[0]
+    model_name, _, coder_cli = resolve_role_config(agent_instance.cfg, role)
 
     plan_text = _format_plan_text(planning_result)
+    if coder_cli == "claude":
+        _save_plan_handoff(agent_instance, planning_result, role)
 
     base_instructions = build_base_diff_instructions(learning_guidance)
     diff_format = build_diff_format_suffix()
@@ -107,6 +109,21 @@ def diff_generate_and_apply(
 
 
 # ============ Internal helpers ============
+
+def _save_plan_handoff(agent_instance, planning_result: Dict[str, Any], role: str) -> None:
+    """Standard plan file for engine-routed Claude coders: workspace/plans/<time>_<role>_<id>.json."""
+    import json, time, uuid
+    from pathlib import Path
+    try:
+        plans_dir = Path(str(agent_instance.cfg.workspace_dir)) / "plans"
+        plans_dir.mkdir(parents=True, exist_ok=True)
+        path = plans_dir / f"{time.strftime('%H%M%S')}_{role}_{uuid.uuid4().hex[:8]}.json"
+        keep = {k: planning_result.get(k) for k in ("mode", "reason", "module", "plan")}
+        path.write_text(json.dumps(keep, ensure_ascii=False, indent=2), encoding="utf-8")
+        logger.info("[PlanHandoff] %s <- %s", role, path.name)
+    except Exception as exc:  # the plan is in the prompt as well; the file is a record
+        logger.warning("[PlanHandoff] could not save plan file: %s", exc)
+
 
 def _format_plan_text(planning_result: Dict[str, Any]) -> str:
     modules_to_modify = planning_result.get("module", [])

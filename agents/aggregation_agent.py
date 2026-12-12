@@ -4,6 +4,7 @@ from typing import Any, List, Optional
 from engine.search_node import SearchNode
 from agents.prompts import prompt_resp_fmt, get_impl_guideline_from_agent
 from agents.coder import plan_and_code_query
+from llm import generate
 
 from agents.triggers import register_node
 from engine.solution_manager import get_branch_top_nodes
@@ -45,7 +46,7 @@ def run(agent, parent_node: Optional[SearchNode] = None) -> Optional[SearchNode]
     introduction = (
         "You are an expert time-series forecasting researcher specializing in Retrieval-Augmented Foundation Models (HARF). "
         "You are provided with multiple successful pure zero-shot Chronos-2 + causal retrieval solutions from different independent branches below. "
-        "Your task is to synthesize their strongest architectural ideas (causal feature engineering from df.csv's 138 variables, "
+        "Your task is to synthesize their strongest architectural ideas (causal feature engineering from df.csv's 14 variables, "
         "covariate selection, similarity/re-ranking metrics, dynamic K, causal scaling, target/context formulation) into ONE SINGLE, "
         "coherent pure zero-shot Chronos-2 + Retrieval pipeline. "
         "STRICTLY FORBIDDEN: model ensembling, prediction averaging/blending/stacking, fine-tuning, or any supervised ML predictors (GBDT/Ridge/MLP/ARIMA)."
@@ -101,6 +102,19 @@ def run(agent, parent_node: Optional[SearchNode] = None) -> Optional[SearchNode]
         f"\n# Task description\n{prompt['Task description']}\n\n"
         f"# Branch Experiences\n{prompt['Branch Experiences']}\n\n{instructions}"
     )
+    # ④ Stage 1: the lead model's synthesis design, no code.
+    design_prompt = role_prompt(
+        agent, "aggregation_plan", introduction,
+        user_prompt + "\n\n# Output for this stage\nReturn ONLY the synthesis design as plain text: what to take "
+        "from which branch, why, and how the pieces fit into one pipeline. Attack the design yourself for "
+        "statistical / causality holes first, and fold valid objections in. No code.",
+        assistant_prefix,
+    )
+    design = generate(prompt=design_prompt, cfg=agent.cfg, role="aggregation_plan").strip()
+    logger.info(f"[Aggregation] synthesis design ready ({len(design)} chars), implementing with role=aggregation")
+
+    # Stage 2: Opus implements the design (engine-routed).
+    user_prompt += f"\n\n# Approved Synthesis Design\n{design}\n\nImplement exactly this design."
     prompt_complete = role_prompt(agent, "aggregation", introduction, user_prompt, assistant_prefix)
 
     plan, code = plan_and_code_query(agent, prompt_complete, role="aggregation")

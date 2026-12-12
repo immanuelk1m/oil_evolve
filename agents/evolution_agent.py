@@ -14,7 +14,7 @@ from agents.prompts import (
     get_impl_guideline_from_agent,
 )
 from agents.improve_agent import run as run_improve
-from agents.planner import run_planner, build_planner_task, build_planner_suffix
+from agents.planner import run_planner, build_planner_task, build_planner_suffix, coder_role_for
 from agents.coder.diff_coder import diff_from_plan
 from agents.prompts.assemble import instructions_md, memory_md, opener, role_prompt
 from agents.common import spawn_child
@@ -83,7 +83,7 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
                 "",
                 "**Tier 2: Causal Retrieval & Feature Mechanism (The \"What\")**",
                 "- Change one mechanism while keeping the overall pipeline.",
-                "- Examples: Calm/volatile regime re-ranking, a new causal 138-variable feature family, analog diversity or causal dynamic K.",
+                "- Examples: Calm/volatile regime re-ranking, a new causal feature family derived from the 14 variables, analog diversity or causal dynamic K.",
                 "",
                 "**Tier 3: Context & Covariate Architecture (The \"Architecture\")**",
                 "- Rework how contexts and covariates are built, based on trajectory insights.",
@@ -244,5 +244,5 @@ def _diff_evolution(agent, prompt_base, data_preview, parent_node):
         introduction=_EVOLUTION_DIFF_INTRODUCTION,
         extra_context=extra_context,
         learning_guidance="Learn from evolution trajectory - use the evolution history to guide your changes. Build on successful patterns and avoid repeating failed approaches from the trajectory.",
-        role="coder",
+        role=coder_role_for(planning_result),
     )

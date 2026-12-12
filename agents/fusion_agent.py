@@ -1,7 +1,8 @@
-"""Fusion Agent: merge solutions from other branches (fallback to improve if no candidates)."""
+"""Fusion Agent: merge solutions from other branches, or (anchored search) the provisional nodes and near-misses of
+the champion's own branch (fallback to improve if no candidates)."""
 
 import logging
-from typing import Any, List
+from typing import Any, List, Optional
 
 from engine.search_node import SearchNode
 from utils.response import wrap_code
@@ -17,7 +18,60 @@ from agents.prompts.shared import build_change_plan_format
 logger = logging.getLogger("MLEvolve")
 
 
+COMBINE_INSTRUCTIONS = [
+    "The champion has not been beaten for many steps, while several attempts came close with DIFFERENT mechanisms.",
+    "This step COMBINES: pick the 2 (at most 3) reference mechanisms that act on different origins or regimes and "
+    "whose gains should add up, and put them together on the current solution. Prefer references marked "
+    "PROVISIONAL or with a high P(better) on val52 over ones that only moved a few origins. Register the constants "
+    "you bring over in both `PARAMS` and `HPO_SPACE`.",
+    "Do not add a mechanism the references did not test. This overrides the advice to adopt ONE technique; all "
+    "HARF rules and guardrails still apply.",
+]
+
+
+# An adopted moonshot lost some Calm MAE: bring back what its predecessor did better (explicit references).
+POST_MOONSHOT_INSTRUCTIONS = [
+    "The current solution just replaced the reference solution: it is better overall, but worse in the calm regime.",
+    "Keep the current solution's new mechanism and restore, from the reference, the part that made it better in calm "
+    "origins (for example by applying the new mechanism only where causal evidence calls for it). Add nothing else. "
+    "Register every constant in both `PARAMS` and `HPO_SPACE`.",
+]
+
+
+def _anchored_candidates(agent, parent_node: SearchNode) -> List[SearchNode]:
+    """References for the anchored search: the gate's provisional nodes first, then the closest near-misses of the
+    champion's branch (distinct predictions, not on the parent's own lineage)."""
+    from engine.node_selection import champion_node, comparison_score
+
+    champ = champion_node(agent)
+    gate = getattr(agent, "ablation_gate", None)
+    champ_score = comparison_score(agent, champ) if champ is not None else None
+    if champ_score is None:
+        return []
+    lineage = set()
+    node = parent_node
+    while node is not None:
+        lineage.add(node.id)
+        node = node.parent
+    margin = gate.gcfg.near_margin if gate is not None else 0.03
+    near = [(score, n) for n in agent.branch_all_nodes.get(champ.branch_id, [])
+            if n is not champ and n.is_buggy is False and not n.is_duplicate
+            and (score := comparison_score(agent, n)) is not None and score <= champ_score + margin]
+    frontier = list(gate.frontier) if gate is not None else []
+    ordered = frontier + [n for _, n in sorted(near, key=lambda item: item[0]) if n not in frontier]
+    seen, out = set(), []
+    for n in ordered:
+        if n.id not in lineage and n.pred_hash not in seen:
+            seen.add(n.pred_hash)
+            out.append(n)
+    return out
+
+
 def _get_fusion_candidates(agent, parent_node: SearchNode) -> List[SearchNode]:
+    if agent.scfg.anchor.use:
+        candidates = _anchored_candidates(agent, parent_node)
+        logger.info(f"Found {len(candidates)} fusion candidates near the champion for node {parent_node.id}")
+        return candidates
     candidates = []
 
     for branch_id in agent.branch_successful_nodes.keys():
@@ -123,8 +177,10 @@ def _scientific_format(multi: bool) -> tuple[str, list[str]]:
                   "⚠️ This structured format enables proper performance tracking and knowledge accumulation.", closing],
     )
 
-def _fuse(agent, parent_node: SearchNode, references: List[SearchNode]) -> SearchNode:
-    """Improve parent_node with ideas from one or several reference nodes of other branches."""
+def _fuse(agent, parent_node: SearchNode, references: List[SearchNode], combine: bool = False,
+          after_moonshot: bool = False) -> SearchNode:
+    """Improve parent_node with ideas from one or several reference nodes; `combine`: put two of them together;
+    `after_moonshot`: the references are what parent_node replaced."""
     multi = len(references) > 1
     introduction = (
         "You are a Kaggle grandmaster attending a competition. " + _INTRO[multi]
@@ -158,6 +214,12 @@ def _fuse(agent, parent_node: SearchNode, references: List[SearchNode]) -> Searc
         "- The final code should be a single, runnable Python script.",
         "- Do not suggest to do EDA.",
     ]
+    if combine:
+        prompt["Instructions"]["🚀 ESCALATION: combine near-misses (overrides the ONE-technique advice)"] = \
+            COMBINE_INSTRUCTIONS
+    if after_moonshot:
+        prompt["Instructions"]["🚀 This step: recover the calm regime (overrides the advice above)"] = \
+            POST_MOONSHOT_INSTRUCTIONS
     prompt["Instructions"] |= get_impl_guideline_from_agent(agent)
     if not agent.acfg.use_diff_mode:
         prompt["Instructions"] |= prompt_resp_fmt()
@@ -174,15 +236,21 @@ def _fuse(agent, parent_node: SearchNode, references: List[SearchNode]) -> Searc
                        diff_fn=lambda: _diff_fusion(agent, prompt, parent_node, reference_text, multi))
 
 
-def run(agent, parent_node: SearchNode) -> SearchNode:
-    candidates = _get_fusion_candidates(agent, parent_node)
+def run(agent, parent_node: SearchNode, combine: bool = False,
+        explicit_refs: Optional[List[SearchNode]] = None) -> SearchNode:
+    """`explicit_refs`: fuse parent_node with exactly these nodes (Mode 2: an adopted moonshot with the champion it
+    replaced) instead of looking for candidates."""
+    if explicit_refs:
+        candidates = [n for n in explicit_refs if n.id != parent_node.id]
+    else:
+        candidates = _get_fusion_candidates(agent, parent_node)
 
-    if not candidates:
+    if not candidates or (combine and len(candidates) < 2):
         logger.info(f"No fusion candidates found for node {parent_node.id}, falling back to normal improve")
         return run_improve(agent, parent_node)
 
     parent_node.add_expected_child_count()
-    return _fuse(agent, parent_node, candidates[:5])
+    return _fuse(agent, parent_node, candidates[:5], combine=combine, after_moonshot=bool(explicit_refs))
 
 
 # ============ Diff fusion pipeline ============
@@ -261,5 +329,5 @@ def _diff_fusion(agent, prompt_base, parent_node, reference_text: str, multi: bo
         execution_output="",
         introduction=_DIFF_INTRODUCTION[multi],
         extra_context=_DIFF_REFERENCE_CONTEXT[multi].format(refs=reference_text) if reference_text else "",
-        role="coder",
+        role="coder_fusion",  # planned by role `fusion`, implemented by Opus
     )

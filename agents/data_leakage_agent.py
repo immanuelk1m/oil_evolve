@@ -7,6 +7,7 @@ from llm import FunctionSpec, query
 from engine.search_node import SearchNode
 from utils.response import wrap_code
 from agents.prompts import harf_rules as R
+from llm import is_provider_error
 
 logger = logging.getLogger("MLEvolve")
 
@@ -58,24 +59,36 @@ DATA_LEAKAGE_CHECK_SPEC = FunctionSpec(
 
 
 def run(agent, node: SearchNode) -> dict:
+    from agents.common import parent_code_diff
+
     try:
+        baseline = getattr(agent, "baseline_metrics", None)
+        seed_mae = f" ({baseline['mae_all']:.6f})" if baseline else ""
         introduction = (
             "You are an expert quantitative time-series & ML auditor specializing in detecting temporal data leakage "
             "and architectural violations in HARF (Retrieval-Augmented Zero-Shot Chronos-2) crude oil forecasting pipelines.\n\n"
             "STRICT HARF CAUSAL & ARCHITECTURAL AUDIT RULES (flag has_leakage=true if ANY violated):\n"
+            f"Audit all five pre-2023 blocks. {R.VALIDATION}\n"
             + "".join(f"{i}. Causality: {rule}\n" for i, rule in enumerate(R.CAUSALITY, 1))
             + f"{len(R.CAUSALITY) + 1}. Forbidden modeling shortcuts: " + "; ".join(R.FORBIDDEN) + ".\n"
             + f"{len(R.CAUSALITY) + 2}. Evaluation integrity: forecasts come from `harf_runtime.run_origins` and the "
-            "score from `harf_runtime.finish` (Full MAE over all 2,688 predictions); the solution must not compute "
-            "or print its own score.\n\n"
-            f"If the code is strictly causal, pure zero-shot Chronos-2 + Retrieval, and legitimately improves MAE below "
-            f"the {R.BASELINE_MAE} baseline, return has_leakage=false with a clear justification."
+            "score from `harf_runtime.finish` (Full MAE over every validation prediction); the solution must not compute "
+            "or print its own score.\n"
+            + f"{len(R.CAUSALITY) + 3}. Data access: `harf_runtime.load_data()` only. No hard-coded dates, years or price "
+            "levels of known events, no calendar or event special-casing, and no knowledge of what the market did "
+            "after the last panel row.\n\n"
+            "SCOPE NOTE: Flag `has_leakage=true` ONLY for the causality, forbidden-modeling, evaluation-integrity, or "
+            "data-access rules above. Do NOT flag inactive `HPO_SPACE` parameters (for example `CANDIDATE_POOL_SIZE` "
+            "when no reranking is active yet): automated HPO detects and drops inactive parameters automatically.\n\n"
+            f"Explain plausible gains in transfer and the Full MAE relative to the seed{seed_mae}. If the code "
+            "satisfies every causality and architecture rule above, return has_leakage=false with a clear justification."
         )
 
         prompt = {
             "Introduction": introduction,
             "Task description": agent.task_desc,
             "Implementation": wrap_code(node.code),
+            "Diff against parent (raw)": f"```diff\n{parent_code_diff(node)}\n```",
             "Execution output": wrap_code(node.term_out, lang=""),
             "Validation metric": f"{node.metric.value:.4f} (maximize={agent.metric_maximize})",
         }
@@ -107,6 +120,8 @@ def run(agent, node: SearchNode) -> dict:
             "confidence": confidence,
         }
     except Exception as e:
+        if is_provider_error(e):
+            raise  # the provider is down: the step is retried later, no node skips its audit
         logger.error(f"Data leakage check failed for node {node.id}: {e}")
         return {
             "has_leakage": False,

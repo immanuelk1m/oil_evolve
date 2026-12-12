@@ -8,6 +8,9 @@ diff-based agents (improve / evolution / fusion / multi_fusion).
 """
 
 from .base_planner import (  # noqa: F401
+    ESCALATION_INSTRUCTIONS,
+    forced_mode,
+    forced_plan_mode,
     run_planner,
     parse_planning_response,
     build_planner_task,
@@ -16,6 +19,8 @@ from .base_planner import (  # noqa: F401
     PLANNING_ALLOWED_MODULES,
     PLANNING_JSON_FORMAT,
     PLANNING_JSON_SCHEMA,
+    PLAN_MODES,
+    coder_role_for,
 )
 from .planner_with_memory import (  # noqa: F401
     generate_initial_plan,

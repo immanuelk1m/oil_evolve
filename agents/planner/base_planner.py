@@ -13,6 +13,8 @@ from __future__ import annotations
 import re
 import json
 import logging
+import threading
+from contextlib import contextmanager
 from typing import Dict, Any, Union
 
 from llm import generate, resolve_role_config
@@ -29,7 +31,61 @@ PLANNING_ALLOWED_MODULES = [
     "training_evaluation",
 ]
 
+# Implementation mode chosen by the planner -> coder role `coder_<mode>` (config agent.models).
+PLAN_MODES = {
+    "surgical": "Precise patch of one feature/loss/post-processing block that keeps the validated "
+                "walk-forward protocol and preprocessing skeleton untouched.",
+    "surgical_complex": "Same as surgical, but the patch is intricate (several interacting edits in one block).",
+    "light": "Light feature / parameter mutation (lag features, constants) where the edit needs the long "
+             "surrounding code context.",
+    "light_short": "Light, short, repetitive mutation that can be fully specified in a few lines "
+                   "(e.g. change constants / thresholds).",
+    "hillclimb": "Metric hill-climbing against a clear target (Full/Calm/Volatile MAE): deeper numeric "
+                 "search over loss-like weighting, retrieval scoring, nonlinear covariate transforms.",
+}
+DEFAULT_PLAN_MODE = "surgical"
+
+# A search step runs in one worker thread, so the engine sets the mode of the plans made inside it here.
+_FORCED = threading.local()
+ESCALATION_INSTRUCTIONS = [
+    "The champion has not been beaten for many steps: single small patches moved too few origins to count.",
+    "This step makes a LARGER change: ONE hypothesis about a failure pattern that shows across many of the "
+    "validation origins, implemented as 2-3 coupled edits that only work "
+    "together (for example a new signal, the scoring term that uses it and the constant it replaces).",
+    "Aim at an effect of about 2% of Full MAE across many origins of both regimes. Do not tune thresholds to a "
+    "few dates, and do not repeat an attempt listed in Memory.",
+    "This overrides any advice in this prompt to make a single atomic change. All HARF rules and guardrails "
+    "still apply.",
+]
+
+
+@contextmanager
+def forced_plan_mode(mode: str):
+    """Every plan made in this thread inside the block gets `mode` (the engine's escalation)."""
+    assert mode in PLAN_MODES, mode
+    _FORCED.mode = mode
+    try:
+        yield
+    finally:
+        _FORCED.mode = None
+
+
+def forced_mode() -> str | None:
+    return getattr(_FORCED, "mode", None)
+
+
+def coder_role_for(planning_result: Dict[str, Any]) -> str:
+    """Coder role for a plan's `mode` (unknown / missing -> surgical). Mode 2's moonshots use `coder_explore`
+    (agents/tournament_agent.py); planners are not offered that mode."""
+    mode = str(planning_result.get("mode") or "").strip().lower()
+    role = f"coder_{mode if mode in PLAN_MODES else DEFAULT_PLAN_MODE}"
+    logger.info(f"[Route] plan mode={mode or '(missing)'} -> {role}")
+    return role
+
+
 PLANNING_JSON_FORMAT = f"""{{
+  "mode": "one of: {' | '.join(PLAN_MODES)} (pick the one that fits THIS plan)",
+  // "mode" picks how the plan is implemented: {'; '.join(f'{k} = {v}' for k, v in PLAN_MODES.items())}
   "reason": "The reason why you chose these components to modify. Based on the current status and execution results: 1) why these components are the most promising ones to focus on, 2) why these components are the right places to apply your modifications.",
   "module": ["module_name_from_allowed_list"],
   // CRITICAL: "module" must be an array (1-3 elements). Each element must be from: [{', '.join([f"'{m}'" for m in PLANNING_ALLOWED_MODULES])}]
@@ -43,6 +99,12 @@ PLANNING_JSON_FORMAT = f"""{{
 PLANNING_JSON_SCHEMA = {
     "type": "object",
     "properties": {
+        "mode": {
+            "type": "string",
+            "enum": list(PLAN_MODES),
+            "description": "How this plan should be implemented. " + " ".join(
+                f"'{k}': {v}" for k, v in PLAN_MODES.items()),
+        },
         "reason": {
             "type": "string",
             "description": "The reason why you chose these components to modify. Based on the current status and execution results: 1) why these components are the most promising ones to focus on, 2) why these components are the right places to apply your modifications. Should be 1-4 sentences including root cause analysis."
@@ -69,7 +131,7 @@ PLANNING_JSON_SCHEMA = {
             "required": []
         }
     },
-    "required": ["reason", "module", "plan"],
+    "required": ["mode", "reason", "module", "plan"],
     "additionalProperties": False
 }
 
@@ -140,6 +202,11 @@ def parse_planning_response(response: Union[str, dict]) -> Dict[str, Any]:
 
 
 def _normalize_planning_result(result: Dict[str, Any]) -> None:
+    mode = str(result.get("mode") or "").strip().lower()
+    if mode not in PLAN_MODES:
+        logger.warning(f"⚠️ Plan mode {mode or '(missing)'!r} not valid, using '{DEFAULT_PLAN_MODE}'")
+        mode = DEFAULT_PLAN_MODE
+    result["mode"] = forced_mode() or mode
     if "reason" not in result:
         result["reason"] = "No reason provided"
     if "module" not in result:

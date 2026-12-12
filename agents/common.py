@@ -13,6 +13,24 @@ from agents.triggers import register_node
 
 logger = logging.getLogger("MLEvolve")
 
+PARENT_DIFF_MAX_CHARS = 60_000
+
+
+def parent_code_diff(node: SearchNode, max_chars: int = PARENT_DIFF_MAX_CHARS) -> str:
+    """Unified diff of `node.code` against its parent's code (what the ⑨ gate reads instead of any plan)."""
+    import difflib
+    parent = getattr(node, "parent", None)
+    parent_code = getattr(parent, "code", None) if parent is not None else None
+    if not parent_code:
+        return "(no parent code: new draft written from scratch)"
+    diff = "".join(difflib.unified_diff(
+        parent_code.splitlines(keepends=True), node.code.splitlines(keepends=True),
+        fromfile="parent/runfile.py", tofile="candidate/runfile.py", n=3,
+    ))
+    if not diff:
+        return "(identical to parent)"
+    return diff if len(diff) <= max_chars else diff[:max_chars] + "\n... [diff truncated]"
+
 
 def make_child(agent, parent_node: SearchNode, stage: str, plan: str, code: str, prompt_complete) -> SearchNode:
     """Create the child node, register it in its parent's branch and close the parent's Top-K exploitation turn."""

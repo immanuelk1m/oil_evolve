@@ -20,8 +20,9 @@ from agents.prompts.assemble import instructions_md, memory_md, opener, role_pro
 logger = logging.getLogger("MLEvolve")
 
 
-def run(agent, init_solution_path: Optional[str] = None) -> SearchNode:
-    """Generate initial draft. If init_solution_path is provided and readable, use file content directly."""
+def run(agent, init_solution_path: Optional[str] = None, node_id: Optional[str] = None) -> SearchNode:
+    """Generate initial draft. If init_solution_path is provided and readable, use file content directly
+    (as node `node_id`, if given)."""
     if init_solution_path:
         try:
             code = Path(init_solution_path).read_text(encoding="utf-8")
@@ -37,6 +38,7 @@ def run(agent, init_solution_path: Optional[str] = None) -> SearchNode:
                 parent=agent.virtual_root,
                 stage="draft",
                 local_best_node=agent.virtual_root,
+                **({"id": node_id} if node_id else {}),
             )
             register_node(agent, new_node, "User-provided init solution (no LLM).", new_branch=True)
             logger.info(f"[draft] → node {new_node.id} (branch={new_node.branch_id}) [init_solution]")
@@ -206,21 +208,21 @@ _SEED_ANCHORED_BRANCH_CHARTERS = (
         + _SEED_KEEP +
         "Modify ONLY retrieval scoring/re-ranking (`retrieve_joint_contexts`) so that within the shape-sorted candidate pool, "
         "calm/low-volatility queries prefer historical analogs with matching causal 8-week price volatility/amplitude rather than pulling crisis windows "
-        "(targeting a Calm MAE below the seed's own Calm MAE while preserving 2026-03-02 shock analog retrieval)."
+        "(targeting a Calm MAE below the seed's own Calm MAE while preserving shock analog retrieval)."
     ),
     (
         "Branch Charter #3 — Shock-Onset vs Post-Peak Reversal Regime Retrieval (Single-Axis Upgrade): "
         + _SEED_KEEP +
-        "Modify ONLY feature engineering & retrieval ranking (`build_features` / `retrieve_joint_contexts`) by adding strictly causal `Idx_OVX` shock level/change "
-        "and Dubai–Brent / Oman–Dubai spread acceleration & drawdown signals to separate surge onset (2026-02-16/23, 2026-03-02) "
-        "from post-peak reversal/crash (2026-03-16) in analog ranking and MI covariates."
+        "Modify ONLY feature engineering & retrieval ranking (`build_features` / `retrieve_joint_contexts`) by adding strictly causal `Idx_SnPVIX`/`GPRD_ACT` shock level/change "
+        "and Dubai–Brent / Oman–Dubai spread acceleration & drawdown signals to separate surge onset "
+        "from post-peak reversal/crash in analog ranking and MI covariates."
     ),
     (
-        "Branch Charter #4 — Physical Oil-Balance `_lag1` & Crack-Spread Variable Expansion (Single-Axis Upgrade): "
+        "Branch Charter #4 — Crack-Spread & Policy-Risk Derived Features (Single-Axis Upgrade): "
         + _SEED_KEEP +
         "Modify ONLY variable universe & causal covariate selection (`BASE_VARIABLES`, `build_features`, `choose_group_covariates`) by causally integrating "
-        "high-signal physical supply/demand variables from df.csv's 138 columns (`Com_Cushing_Inv_Chg_lag1`, `Com_RefUtil_lag1`, `Com_USCrude_Inv_Chg_lag1`, "
-        "`Com_Petronet_Diesel_0_05pct`, `Com_Petronet_HSFO_380cst_3_5pct`, `Idx_OVX`) plus causal crack spreads and anti-redundancy / family-balanced MI selection."
+        "derived signals from df.csv's 14 variables only (product cracks vs Dubai from `Com_Petronet_Gasoline_92RON`, `Com_Petronet_HSFO_180cst_3_5pct`, "
+        "`Com_Petronet_Kerosene`, `Com_Petronet_Naphtha`; `USEPUINDXD`/`GPRD*`/`N10D` surges) plus anti-redundancy / family-balanced MI selection."
     ),
 )
 
@@ -255,7 +257,7 @@ def plan_initial_draft(agent, prior_plans: tuple[str, ...]):
     charter = (
         _SEED_ANCHORED_BRANCH_CHARTERS[charter_idx]
         if charter_idx < len(_SEED_ANCHORED_BRANCH_CHARTERS)
-        else "Propose ONE single-axis causal retrieval or 138-variable feature upgrade directly on top of {seed} while preserving raw-price Chronos-2 context."
+        else "Propose ONE single-axis causal retrieval or derived-feature upgrade (14 variables) directly on top of {seed} while preserving raw-price Chronos-2 context."
     ).format(seed=seed)
 
     planning_instructions = {
@@ -264,8 +266,9 @@ def plan_initial_draft(agent, prior_plans: tuple[str, ...]):
     }
     planning_instructions["Seed-Anchored Single-Axis Branch Charter (MANDATORY)"] = [
         charter,
-        "DO NOT rewrite from scratch and DO NOT replace raw dollar-price Chronos-2 targets with log-ratios or per-window target rescaling (proven to break 2026-03-02 shock capture and fail RMSE/Volatile guardrails).",
+        "DO NOT rewrite from scratch and DO NOT replace raw dollar-price Chronos-2 targets with log-ratios or per-window target rescaling.",
         f"State explicitly: (1) the single function/axis to modify in {seed}, (2) what baseline behavior stays unchanged, and (3) expected Calm MAE vs Volatile MAE/RMSE impact.",
+        "PARAMS / HPO_SPACE: any new numeric constant (context length, threshold, band, weight) must be registered in both `PARAMS` and `HPO_SPACE`, so that the automated HPO can tune it fairly.",
     ]
     planning_prompt = {
         **prompt,
@@ -288,13 +291,22 @@ def plan_initial_draft(agent, prior_plans: tuple[str, ...]):
     raise ValueError("Initial draft planner did not return a plain-text plan")
 
 
+DRAFT_CODER_ROLES = ("coder_draft", "coder_hillclimb", "coder_explore")  # ② base, ③ moonshot A, ④ moonshot B
+
+
+def draft_coder_role(agent) -> str:
+    """Rotate draft coding through ②/③/④ by the number of drafts already under the root."""
+    n = sum(1 for child in agent.virtual_root.children if child.stage == "draft")
+    return DRAFT_CODER_ROLES[n % len(DRAFT_CODER_ROLES)]
+
+
 def code_initial_draft(agent, plan: str, prompt):
     seed_code = _load_seed_baseline_code(agent)
     coding_prompt = {
         **prompt,
         "Introduction": (
             f"Implement the approved single-axis pure zero-shot Chronos-2 + causal retrieval (HARF) upgrade directly on top of {_seed_name(agent)}. "
-            "Preserve the verified raw-price Chronos-2 pipeline, exact 168-origin causal protocol, and submission format. "
+            "Preserve the verified raw-price Chronos-2 pipeline, exact causal validation protocol, `PARAMS` + `HPO_SPACE` contract, and submission format. "
             "Return the complete runnable Python script without any ensembling, fine-tuning, or supervised ML models."
         ),
         "Instructions": {
@@ -311,9 +323,12 @@ def code_initial_draft(agent, plan: str, prompt):
     del coding_prompt["Instructions"]["🔬 Critical: Scientific Approach to Design"]
     coding_prompt["Instructions"]["Solution sketch guideline"] = [
         "Start from the Seed Baseline Code above and apply ONLY the approved single-axis upgrade cleanly.",
-        "Preserve raw dollar-price Chronos-2 target series and exact 168-origin causal evaluation in ./input.",
-        "Use ONLY pure zero-shot amazon/chronos-2 + causal retrieval over df.csv (138 features). NO ensembling, NO fine-tuning, NO supervised ML models.",
+        "Preserve raw dollar-price Chronos-2 target series and the exact causal validation over every origin of the fold table.",
+        "Keep the `PARAMS` and `HPO_SPACE` literals: any new numeric constant (context length, threshold, band, weight) must be registered in both `PARAMS` and `HPO_SPACE`, so that the automated HPO can tune it fairly.",
+        "Use ONLY pure zero-shot amazon/chronos-2 + causal retrieval over df.csv (14 variables, no others). NO ensembling, NO fine-tuning, NO supervised ML models.",
     ]
-    prompt_complete = _format_draft_prompt(agent, coding_prompt, role="coder")
-    _, code = _generate_draft(agent, coding_prompt, prompt_complete, role="coder")
+    role = draft_coder_role(agent)
+    logger.info(f"[Draft] coding role={role}")
+    prompt_complete = _format_draft_prompt(agent, coding_prompt, role=role)
+    _, code = _generate_draft(agent, coding_prompt, prompt_complete, role=role)
     return code, prompt_complete

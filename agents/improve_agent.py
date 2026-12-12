@@ -13,7 +13,10 @@ from agents.prompts import (
     get_internet_clarification,
     get_impl_guideline_from_agent,
 )
-from agents.planner import run_planner, generate_initial_plan, refine_plan_to_json, build_planner_task, build_planner_suffix
+from agents.planner import (
+    ESCALATION_INSTRUCTIONS, build_planner_suffix, build_planner_task, coder_role_for, forced_mode,
+    generate_initial_plan, refine_plan_to_json, run_planner,
+)
 from agents.coder.diff_coder import diff_from_plan
 from agents.prompts.assemble import instructions_md, memory_md, opener, role_prompt
 from agents.common import spawn_child
@@ -59,17 +62,17 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
                 "Choose a controlled **Tier 2 or Tier 3 HARF mechanism upgrade**:",
                 "",
                 "**Tier 1: Fine Calibration**",
-                "- Scope: Point decay, MI bin/window, covariate count, or re-ranking blend weight.",
+                "- Scope: Point decay, MI bin/window, covariate count, or re-ranking blend weight. Low value: the automated HPO tunes these after the search.",
                 "",
                 "**Tier 2: Causal Retrieval & Feature Mechanism (Recommended)**",
                 "- Scope:",
                 "    - **Calm/Volatile Regime Re-Ranking**: Separate calm-regime amplitude matching from shock-regime retrieval inside the top-24 pool.",
-                "    - **138-Variable Causal Expansion**: Add ONE physical balance (`_lag1` Cushing/EIA/RefUtil), CFTC positioning, or crack-spread family with anti-redundancy (mRMR/family-reserved) MI selection.",
+                "    - **Derived Signals from the 14 Variables**: Add ONE derived family (crude spreads, product cracks vs Dubai, VIX/EPU/GPR changes) with anti-redundancy (mRMR/family-reserved) MI selection. df.csv has no other columns.",
                 "    - **Analog Diversity / Causal Dynamic K**: Prevent consecutive adjacent calendar weeks from dominating K=3 context, or select K causally per regime.",
                 "",
                 "**Tier 3: Context & Covariate Architecture (Within Pure Zero-Shot Chronos-2)**",
                 "- Scope:",
-                "    - **Shock vs Reversal Covariates**: Feed causal `Idx_OVX`/spread drawdown/acceleration or known step-profile covariates while KEEPING raw dollar-price `OIL_TARGETS` intact (do NOT rescale targets with log-ratios, which breaks 2026-03-02).",
+                "    - **Shock vs Reversal Covariates**: Feed causal VIX/GPR/spread drawdown/acceleration or known step-profile covariates while KEEPING raw dollar-price `OIL_TARGETS` intact (do NOT rescale targets with log-ratios).",
                 "    - **Multi-Scale Causal Retrieval**: Combine short (4-8w) shock-momentum similarity with 16w shape similarity.",
                 "",
                 "**Current Status**:",
@@ -80,8 +83,9 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
                 "**⚠️ MANDATORY CHECKLIST FOR YOUR PROPOSAL**:",
                 "1. Name the EXACT single function/mechanism you will change.",
                 "2. State what raw-price Chronos-2 behavior stays unchanged.",
-                "3. Predict the expected Calm MAE vs Volatile MAE/RMSE (`2026-03-02`, `2026-03-16`) trade-off based on the P&L table in the execution log.",
+                "3. Predict the expected Calm MAE vs Volatile MAE/RMSE trade-off based on the P&L table and the top volatile validation origins in the execution log.",
                 "4. Explain how this differs from prior failed/near-miss attempts in Memory (NEVER revert to identical seed code).",
+                "5. List the constants you add, with their default and range: any new numeric constant (context length, threshold, band, weight) must be registered in both `PARAMS` and `HPO_SPACE`, so that the automated HPO can tune it fairly.",
             ],
         }
     else:
@@ -161,18 +165,22 @@ def run(agent, parent_node: SearchNode) -> SearchNode:
             "Consider TWO types of improvements (both are valid, but think about which is more appropriate):",
             "",
             "**Type A: Surgical HARF Mechanism Upgrade (Strongly Preferred)**",
-            "- Preserve raw-price `amazon/chronos-2` multivariate group context and modify ONE causal retrieval, re-ranking, 138-variable feature, or covariate-selection mechanism.",
-            "- Use the Calm vs Volatile P&L table (`Calm MAE`, `Volatile MAE`, `Full RMSE`, `2026-03-02`, `2026-03-16`) to fix guardrail excess OR push Full MAE lower without losing shock capture.",
+            "- Preserve raw-price `amazon/chronos-2` multivariate group context and modify ONE causal retrieval, re-ranking, derived feature (from the 14 variables), or covariate-selection mechanism.",
+            "- Use the Calm vs Volatile P&L table (`Calm MAE`, `Volatile MAE`, `Full RMSE`, top volatile validation origins) to fix guardrail excess OR push Full MAE lower without losing shock capture.",
             "",
             "**Type B: Controlled Context/Scaling Redesign (Only Within Pure Zero-Shot Chronos-2 + Retrieval)**",
-            "- NEVER use ensembling, supervised ML models, fine-tuning, or target log-ratio rescaling that breaks `2026-03-02`.",
+            "- NEVER use ensembling, supervised ML models, fine-tuning, or target log-ratio rescaling.",
             "- NEVER revert to identical baseline code already evaluated in Memory.",
+            "- `PARAMS` / `HPO_SPACE`: any new numeric constant (context length, threshold, band, weight) must be registered in both `PARAMS` and `HPO_SPACE`, so that the automated HPO can tune it fairly. Do not spend a step on only re-tuning existing constants.",
             "",
             "- Your plan should be concise but comprehensive: Must address WHY/HOW/WHAT (2-4 sentences each). Avoid verbosity - every sentence should add new insight. Natural length: around 8-12 sentences for a complete reasoning process.\n",
             "- Don't suggest to do EDA.\n",
         ],
     }
 
+    if forced_mode() == "hillclimb":
+        prompt["Instructions"]["🚀 ESCALATION: larger coordinated change (overrides the single-change advice)"] = \
+            ESCALATION_INSTRUCTIONS
     prompt["Instructions"] |= get_impl_guideline_from_agent(agent)
     prompt["Instructions"] |= prompt_leakage_prevention()
     internet_clarification = get_internet_clarification(getattr(agent.cfg, "pretrain_model_dir", ""))
@@ -259,5 +267,5 @@ def _diff_improve(agent, prompt_base, data_preview, parent_node):
         data_preview=data_preview,
         execution_output=context["execution_output"],
         introduction=_IMPROVE_DIFF_INTRODUCTION,
-        role="coder",
+        role=coder_role_for(planning_result),
     )
