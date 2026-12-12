@@ -198,7 +198,8 @@ class GlobalMemoryLayer:
             if parent_node and parent_node.is_buggy and not node.is_buggy:
                 return 1
             return -1
-        if node.stage in ("improve", "evolution", "fusion") and parent_node and parent_node.metric and node.metric:
+        builds_on_parent = node.stage in ("improve", "evolution", "fusion") or node.stage.startswith("tournament_")
+        if builds_on_parent and parent_node and parent_node.metric and node.metric:
             bm, cm = parent_node.metric.value, node.metric.value
             if node.metric.maximize:
                 if cm > bm:
