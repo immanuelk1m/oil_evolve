@@ -17,6 +17,9 @@ from utils.metric import MetricValue, gain
 from utils.response import trim_long_string
 
 logger = logging.getLogger("MLEvolve")
+MEMORY_FULL_ATTEMPTS = 20
+STAGES = ("root", "improve", "debug", "draft", "fusion_draft", "evolution", "fusion",
+          "tournament_orthodox_1", "tournament_orthodox_2", "tournament_moonshot")
 
 
 @dataclass(eq=False)
@@ -39,6 +42,7 @@ class SearchNode(DataClassJsonMixin):
     _term_out: list[str] = field(default=None, kw_only=True)  # type: ignore
     exec_time: float = field(default=None, kw_only=True)  # type: ignore
     execution_skipped: bool = field(default=False, kw_only=True)
+    review_rejection: str | None = field(default=None, kw_only=True)  # ⑨ gate reason; node is not executed
     exc_type: str | None = field(default=None, kw_only=True)
     exc_info: dict | None = field(default=None, kw_only=True)
     exc_stack: list[tuple] | None = field(default=None, kw_only=True)
@@ -50,13 +54,21 @@ class SearchNode(DataClassJsonMixin):
     is_valid: bool = field(default=None, kw_only=True)  # type: ignore
     feasible: bool = field(default=False, kw_only=True)
     raw_mae: float | None = field(default=None, kw_only=True)
+    transfer_score: float | None = field(default=None, kw_only=True)  # nested measurement before search/gate penalties
     search_score: float | None = field(default=None, kw_only=True)
     pred_hash: str | None = field(default=None, kw_only=True)
     code_hash: str | None = field(default=None, kw_only=True)
     is_duplicate: bool = field(default=False, kw_only=True)
+    provisional: bool = field(default=False, kw_only=True)  # ablation gate: a base to build on, not the best node
+
+    # ---- dual engine (engine/agent_search.py); the defaults are those of journals written before it ----
+    engine_mode: str = field(default="mode1", kw_only=True)  # mode1 | mode2_tournament | mode2_post_fusion
+    tournament_round: int | None = field(default=None, kw_only=True)
+    tournament_slot: str | None = field(default=None, kw_only=True)  # orthodox_1 | orthodox_2 | moonshot
 
     # ---- search / MCTS ----
-    stage: Literal["root", "improve", "debug", "draft", "fusion_draft", "evolution", "fusion"]
+    stage: Literal["root", "improve", "debug", "draft", "fusion_draft", "evolution", "fusion",
+                   "tournament_orthodox_1", "tournament_orthodox_2", "tournament_moonshot"]
     visits: int = field(default=0, kw_only=True)
     total_reward: float = field(default=0.0, kw_only=True)
     is_terminal: bool = field(default=False, kw_only=True)
@@ -84,7 +96,7 @@ class SearchNode(DataClassJsonMixin):
     def __post_init__(self) -> None:
         if self.parent is not None:
             self.parent.children.add(self)
-        if self.stage not in ["root", "improve", "debug", "draft", "fusion_draft", "evolution", "fusion"]:
+        if self.stage not in STAGES:
             raise ValueError(f"Invalid stage: {self.stage}")
 
     # ---- base node properties ----
@@ -214,7 +226,9 @@ class SearchNode(DataClassJsonMixin):
 
         for idx, n in enumerate(sorted_children, 1):
             summary_part = f"Attempt #{idx}:\n"
-            summary_part += f"Design: {n.plan}\n"
+            # a frontier node collects dozens of children: the best MEMORY_FULL_ATTEMPTS in full, the rest in brief
+            design = str(n.plan) if idx <= MEMORY_FULL_ATTEMPTS else trim_long_string(str(n.plan), 400)
+            summary_part += f"Design: {design}\n"
 
             if include_code and self.code and n.code:
                 code_diff = self._compute_code_diff(self.code, n.code)

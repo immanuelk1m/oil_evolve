@@ -4,6 +4,7 @@ import re
 from typing import cast
 
 from llm import FunctionSpec, compile_prompt_to_md, query
+from engine import baseline_val52
 from engine.search_node import SearchNode
 from engine.executor import ExecutionResult
 from utils.metric import MetricValue, WorstMetricValue
@@ -187,6 +188,28 @@ def _determine_buggy(node: SearchNode, response: dict, has_csv_submission: bool)
         logger.warning(f"Node {node.id} marked as buggy: {'; '.join(failure_reasons)}")
 
 
+def _validate_against_seed(agent, node: SearchNode, *, submission_path, **kwargs) -> tuple[dict, dict | None]:
+    """(validation result, the seed metrics it was judged by). The first execution-valid node is the seed: it has no
+    limits and its metrics become every later node's guardrails. A node that loses that race is validated again."""
+    contract = getattr(getattr(agent.cfg, "pipeline", None), "require_hpo_contract", True)
+    while True:
+        baseline = getattr(agent, "baseline_metrics", None)
+        seed_path = getattr(agent, "baseline_submission_path", None) if baseline is not None else None
+        if baseline is not None and seed_path is None:
+            log_dir = getattr(agent.cfg, "log_dir", None)
+            saved = baseline_val52.load(log_dir) if log_dir is not None else None
+            if saved is not None:
+                seed_path = (baseline_val52.load_submission_path(log_dir)
+                             or submission_file(agent.cfg.workspace_dir, saved[0]))
+        val = validate_harf_submission(submission_path=submission_path, **kwargs, code=node.code,
+                                       enforce_guardrails=True, baseline_metrics=baseline,
+                                       seed_submission_path=seed_path, require_hpo_contract=contract)
+        register = getattr(agent, "register_baseline", None)
+        if (baseline is not None or register is None or not val["execution_valid"]
+                or register(node, val["metrics"], submission_path=submission_path)):
+            return val, baseline
+
+
 def _validate_format_with_retry(agent, node: SearchNode, reported_score: float | None = None):
     """Run local deterministic HARF validator separating execution_valid, feasible, and search_score."""
     submission_path = submission_file(agent.cfg.workspace_dir, node.id)
@@ -194,13 +217,8 @@ def _validate_format_with_retry(agent, node: SearchNode, reported_score: float |
     if not (data_dir / "df.csv").exists():
         data_dir = agent.cfg.data_dir
 
-    val = validate_harf_submission(
-        submission_path=submission_path,
-        data_dir=data_dir,
-        reported_score=reported_score,
-        code=node.code,
-        enforce_guardrails=True,
-    )
+    val, baseline = _validate_against_seed(agent, node, submission_path=submission_path, data_dir=data_dir,
+                                           reported_score=reported_score)
 
     if not val["execution_valid"]:
         cat = val.get("error_category", "VALIDATION_ERROR")
@@ -220,7 +238,10 @@ def _validate_format_with_retry(agent, node: SearchNode, reported_score: float |
 
     node.is_valid = True
     node.feasible = feasible
-    node.raw_mae = float(metrics["mae_all"])
+    nested = metrics.get("nested_transfer")
+    mae_key = "val52_mae" if nested is not None else "mae_all"
+    node.raw_mae = float(metrics[mae_key])
+    node.transfer_score = float(nested["transfer_score"]) if nested is not None else None
     node.search_score = search_score
     node.pred_hash = pred_hash
 
@@ -230,6 +251,7 @@ def _validate_format_with_retry(agent, node: SearchNode, reported_score: float |
         feasible=feasible,
         guardrail_messages=val.get("guardrail_messages"),
         search_score=search_score,
+        baseline_metrics=baseline,
     )
     tag = "FEASIBLE PASS" if feasible else "NEAR-MISS (execution_valid=True, feasible=False)"
     logger.info("[validate] node %s %s\n%s", node.id, tag, summary_block)
@@ -390,6 +412,12 @@ def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
             "is_bug": False,
             "summary": "Clean run; metrics computed by the deterministic HARF validator (LLM review skipped).",
         }
+    elif node.exc_type == "ReviewRejected":
+        logger.info("[parse] node %s: rejected by review gate, LLM review skipped", node.id)
+        response = {
+            "is_bug": True,
+            "summary": f"Rejected before execution by the read-only review gate:\n{node.term_out[-2000:]}",
+        }
     elif node.exc_type in _COMPILE_ERRORS:
         logger.info("[parse] node %s: %s, LLM review skipped", node.id, node.exc_type)
         response = {
@@ -452,7 +480,7 @@ def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
                     )
                 elif pred_hash:
                     seen_hashes.add(pred_hash)
-            # Search metric uses continuous penalized search_score (== raw Full MAE when feasible=True)
+            # The verified objective includes any guardrail penalty.
             response["metric"] = float(val_result["search_score"])
 
     if node.is_buggy:
@@ -461,6 +489,10 @@ def run(agent, node: SearchNode, exec_result: ExecutionResult) -> SearchNode:
         _validate_metric_direction(agent, node, response)
         if not node.is_buggy:
             _check_data_leakage(agent, node, response)
+
+    gate = getattr(agent, "ablation_gate", None)
+    if gate is not None:
+        gate.apply(agent, node)
 
     status = "FAIL" if node.is_buggy else ("FEASIBLE" if node.feasible else "NEAR-MISS")
     logger.info(

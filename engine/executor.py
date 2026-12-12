@@ -16,6 +16,7 @@ import threading
 import time
 import traceback
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from multiprocessing import Lock
 from pathlib import Path
@@ -142,6 +143,45 @@ class Interpreter:
             return compile_result
         return self._run_subprocess(code=code, id=id, working_dir=working_dir)
 
+    def _claim_slot(self) -> int:
+        with self.lock:
+            slot = next((i for i, busy in enumerate(self.status_map) if not busy), None)
+            if slot is None:
+                raise RuntimeError("All execution slots are in use")
+            self.status_map[slot] = 1
+            self.current_parallel_run += 1
+            return slot
+
+    def _release_slot(self, slot: int) -> None:
+        with self.lock:
+            self.status_map[slot] = 0
+            self.current_parallel_run -= 1
+
+    def _slot_cores(self, slot: int, available: set[int]) -> set[int]:
+        cores = sorted(available)[:self.cpu_number]
+        share = max(1, len(cores) // self.max_parallel_run)
+        start = slot * share
+        return set(cores[start:start + share]) or {cores[slot % len(cores)]}
+
+    @contextmanager
+    def _slot_affinity(self, slot: int):
+        available = os.sched_getaffinity(0)
+        os.sched_setaffinity(0, self._slot_cores(slot, available))
+        try:
+            yield
+        finally:
+            os.sched_setaffinity(0, available)
+
+    @contextmanager
+    def probe_slot(self):
+        """Reserve a search slot and let the probe subprocess inherit its CPU slice."""
+        slot = self._claim_slot()
+        try:
+            with self._slot_affinity(slot):
+                yield slot
+        finally:
+            self._release_slot(slot)
+
     def _run_subprocess(self, code: str, id, working_dir: str | None = None):
         """
         Execute code via subprocess (avoids CUDA fork issues).
@@ -149,31 +189,13 @@ class Interpreter:
         """
         logger.info("REPL is executing code via subprocess")
         logger.info(f"Current running process: {self.current_parallel_run}")
-        process_id = None
-
-        with self.lock:
-            self.current_parallel_run += 1
-            for idx in range(self.max_parallel_run):
-                if self.status_map[idx] == 0:
-                    self.status_map[idx] = 1
-                    process_id = idx
-                    logger.info(f"Assigned process_id: {process_id}")
-                    break
-                elif idx == self.max_parallel_run - 1:
-                    logger.info("reach max process parallel number")
-                    raise ValueError("reach max process parallel number")
+        process_id = self._claim_slot()
 
         start_time = time.time()
         runfile_path = None
         proc = None
         
         try:
-            cpu_number_per_session = max(1, int(self.cpu_number / self.max_parallel_run))
-            avail_cpus = sorted(os.sched_getaffinity(0))
-            start = process_id * cpu_number_per_session
-            cpu_set = set(avail_cpus[start:start + cpu_number_per_session]) or set(avail_cpus)
-            logger.info(f"has set process_id:{process_id} to use cpu: {cpu_set}")
-
             run_wd = Path(working_dir).resolve() if working_dir is not None else self.working_dir
             child_env = {**os.environ, "PYTHONUNBUFFERED": "1",
                          "HARF_OUT_SUBMISSION": str(submission_file(run_wd, id))}
@@ -183,19 +205,17 @@ class Interpreter:
                 f.write(code)
 
             cmd = [sys.executable, str(runfile_path)]
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(run_wd),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-                env=child_env,
-                start_new_session=True,
-            )
-            # pinned before the interpreter finishes starting, so every thread and process it creates inherits it
-            # (the solution text stays untouched: no prepended code, `from __future__` keeps working)
-            os.sched_setaffinity(proc.pid, cpu_set)
+            with self._slot_affinity(process_id):
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(run_wd),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                    env=child_env,
+                    start_new_session=True,
+                )
             with self._procs_lock:
                 self._active_procs[process_id] = proc
 
@@ -312,9 +332,6 @@ class Interpreter:
             except Exception as e:
                 logger.warning(f"Failed to remove runfile after subprocess execution: {e}")
             
-            with self.lock:
-                if process_id is not None:
-                    self.status_map[process_id] = 0
-                    self.current_parallel_run -= 1
+            self._release_slot(process_id)
 
 

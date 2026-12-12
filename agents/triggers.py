@@ -16,21 +16,28 @@ def should_check_data_leakage(agent, node: SearchNode) -> bool:
     raw_mae = getattr(node, "raw_mae", None)
     metric_value = raw_mae if raw_mae is not None else node.metric.value
     maximize = agent.metric_maximize
+    baseline = getattr(agent, "baseline_metrics", None) or {}
+    nested = "val52_mae" in baseline
 
     if maximize:
         is_extreme = (metric_value >= agent.acfg.leakage_max_threshold)
     else:
-        is_extreme = (metric_value <= agent.acfg.leakage_min_threshold)
+        # suspiciously low = far below the seed's own MAE on the same origins (unknown until the seed has run)
+        baseline_mae = baseline.get("val52_mae" if nested else "mae_all")
+        is_extreme = baseline_mae is not None and (raw_mae is not None or not nested) and (
+            metric_value <= agent.acfg.leakage_min_ratio * baseline_mae)
 
     is_new_best_feasible = False
     if getattr(agent.acfg, "leakage_audit_on_new_best", True) and getattr(node, "feasible", False):
-        best_val = agent.best_node.raw_mae if (agent.best_node and getattr(agent.best_node, "raw_mae", None) is not None) else agent.best_metric
+        best_mae = getattr(agent.best_node, "raw_mae", None)
+        best_val = agent.best_metric if nested or best_mae is None else best_mae
+        candidate_val = node.metric.value if nested else metric_value
         if best_val is None:
             is_new_best_feasible = True
         elif maximize:
-            is_new_best_feasible = metric_value > best_val
+            is_new_best_feasible = candidate_val > best_val
         else:
-            is_new_best_feasible = metric_value < best_val
+            is_new_best_feasible = candidate_val < best_val
 
     if is_extreme or is_new_best_feasible:
         reason = "extreme raw MAE" if is_extreme else "new feasible best candidate"
