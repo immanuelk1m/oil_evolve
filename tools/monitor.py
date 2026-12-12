@@ -4,13 +4,22 @@
     python tools/monitor.py                           # history view, refresh every 2 s
     python tools/monitor.py --view live --once        # print one frame of the live view and exit
 
-Keys: 1 history (one row per run, pruning, seed files) · 2 live (SOTA, chart, recent nodes, events)
-· tab switch · q quit.
+Keys: 1 history (leaderboard, LLM routing, live log, seed files) · 2 live (SOTA, chart, recent nodes, events)
+· tab switch · v only runs with the live run's variables / all runs · q quit.
 
-Every panel covers all runs under runs/*_harf_*, numbered on one cumulative step axis; a resumed run's
+The adoption gate's state is shown too: ◇ marks a provisional node (better than the champion but not
+clear enough to replace it; the search builds on it), and the live view's stats panel lists the frontier
+and how many steps have passed without progress (the search escalates to larger changes after
+`search.escalate_after`).
+
+Every panel covers the runs under runs/*_harf_* that may read the same variables as the run on screen (its data
+folder: splits/val52 = the fair pipeline's validation origins, harf_task/data14 = 14 variables, harf_task/data =
+138), because their scores do not compare; `v` or `--vars all` shows every run. They are numbered on one cumulative step axis; a resumed run's
 copied nodes count only in the run that made them. The score is
-Full MAE (lower is better); the dashed line is the v367h5clean baseline. Only the running count and the
-event tail are about the run in progress.
+Full MAE (lower is better); the dashed line is the baseline: a fair run's own seed on val52
+(logs/baseline_val52.json), the paper baseline on the evaluation period for older runs. Only the running count and the
+event tail are about the run in progress, and so is the LLM routing table: the model/effort/CLI each role of that
+run calls, from the `[mode]` line run.py logs at start (effort caps applied) and logs/config.yaml.
 
 It only reads files the run already writes (logs/journal.json, logs/config.yaml, logs/MLEvolve.log),
 so starting or quitting it never affects the search.
@@ -21,6 +30,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
+import functools
 import json
 import math
 import os
@@ -60,21 +70,83 @@ def _load_constants():
 
 
 C = _load_constants()
-EPS = 1e-6  # baseline seed reproduces 4.14593078..., which must not count as a win
-BASE = {"full": C.BASELINE_FULL_MAE, "rmse": C.BASELINE_FULL_RMSE, "volatile": C.BASELINE_VOLATILE_MAE,
-        "volatile_rmse": C.BASELINE_VOLATILE_RMSE, **C.BASELINE_BY_HORIZON, **C.BASELINE_BY_TARGET}
+EPS = 1e-6  # a re-run of the baseline differs in the last digits, which must not count as a win
+FAIR_DATA = ("val52", "val260")
+EVAL_BASE = {"full": C.BASELINE_FULL_MAE, "rmse": C.BASELINE_FULL_RMSE, "volatile": C.BASELINE_VOLATILE_MAE,
+             "volatile_rmse": C.BASELINE_VOLATILE_RMSE, **C.BASELINE_BY_HORIZON, **C.BASELINE_BY_TARGET}
+BASE = dict(EVAL_BASE)  # the baseline on screen; set_base() switches it to the run's own
 TARGETS = list(C.TARGET_SHORT.values())
 HORIZONS = list(C.BASELINE_BY_HORIZON)
+BASE_METRICS = {"full": "mae_all", "rmse": "rmse_all", "volatile": "volatile_mae", "volatile_rmse": "volatile_rmse",
+                **{h: f"mae_{h}" for h in HORIZONS}, **{short: f"mae_{t}" for t, short in C.TARGET_SHORT.items()}}
+VAL52_BASE_METRICS = {"full": "val52_mae", "rmse": "val52_rmse", "volatile": "val52_vol_mae",
+                      "volatile_rmse": "val52_vol_rmse"}
+STAGE_NAMES = {"split": "Split & Seal", "evolution": "Evolution", "lineage_audit": "Lineage Audit",
+               "hpo": "HPO", "sealed_eval": "Sealed Eval",
+               "leaderboard": "Leaderboard", "done": "Done"}
+
+
+def set_base(run_dir: Path, data: str) -> None:
+    """Load the fair run's seed metrics or the evaluation baseline for a legacy run."""
+    if data not in FAIR_DATA:
+        BASE.update(EVAL_BASE)
+        return
+    try:
+        metrics = json.loads((run_dir / "logs" / "baseline_val52.json").read_text())["metrics"]
+    except (OSError, ValueError, KeyError):
+        metrics = {}
+    BASE.update({k: float(metrics.get(name, math.nan)) for k, name in BASE_METRICS.items()})
+    if data == "val260":
+        BASE.update({k: float(metrics[name]) for k, name in VAL52_BASE_METRICS.items()
+                     if metrics.get(name) is not None})
+
+
+def base_ref() -> float | None:
+    """The chart's baseline line."""
+    return None if math.isnan(BASE["full"]) else BASE["full"]
+
+
+def base_label(data: str) -> str:
+    what = "seed on val52" if data in FAIR_DATA else "original HARF (2026-05-09)"
+    if math.isnan(BASE["full"]):
+        return f"{what}: not run yet"
+    return f"{what} Full MAE {BASE['full']:.6f} · Volatile {BASE['volatile']:.4f}"
+
+
+def stage_text(run_dir: Path) -> str:
+    """Where the fair pipeline is (pipeline_state.json); "" for the runs before it."""
+    try:
+        state = json.loads((run_dir / "pipeline_state.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    stage = state.get("stage")
+    text = f"stage: {STAGE_NAMES.get(stage, stage)}"
+    status = ((state.get("stages") or {}).get(stage) or {}).get("status")
+    if status in ("failed", "interrupted"):
+        text += f" ({status})"
+    if stage == "hpo":
+        count = sum((p / "result.json").is_file() or (p / "val260_run" / "result.json").is_file()
+                    for p in (run_dir / "hpo" / "trials").glob("t_*"))
+        text += f" ({count} trials run)"
+    return text
 
 
 class _LenientLoader(yaml.SafeLoader):
     """The saved run config holds python/* tags (PosixPath etc.); read them as plain values."""
 
 
-_LenientLoader.add_multi_constructor("tag:yaml.org,2002:python/", lambda loader, suffix, node: None)
+def _python_tag(loader, suffix, node):
+    if suffix.startswith("object/apply:pathlib") and isinstance(node, yaml.SequenceNode):
+        return "/".join(str(part) for part in loader.construct_sequence(node))
+    return None
+
+
+_LenientLoader.add_multi_constructor("tag:yaml.org,2002:python/", _python_tag)
 
 PROGRESS_RE = re.compile(r"Progress: (\d+)/(\d+) steps completed, (\d+) tasks running")
 LINE_TS_RE = re.compile(r"^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+\] (\w+): (.*)$")
+# run.py logs the routing it applied once at start: "[mode] mixed: draft=gemini-4-neon/high coder=claude-opus-5-5/medium …"
+MODE_RE = re.compile(r"\[mode\] (\S+): (.*)")
 EVENT_MARKS = ("📤", "✅", "❌", "🏁", "⏹️", "♻️", "🚀", "marked as buggy", "New best", "429", "rate limit")
 METRIC_RES = {
     "full": re.compile(r"Full MAE\s*[:=]\s*([\d.]+)"),
@@ -83,6 +155,38 @@ METRIC_RES = {
     "volatile_rmse": re.compile(r"Volatile\s*:.*?\|\s*RMSE=([\d.]+)"),
     **{k: re.compile(rf"\b{k}=([\d.]+)") for k in HORIZONS + TARGETS},
 }
+NESTED_METRIC_RES = {
+    key: re.compile(rf"^\s*{label} \| [^\n|]+ \| ([\d.]+)", re.M)
+    for key, label in (("full", "MAE_full"), ("rmse", "RMSE_full"), ("volatile", "MAE_volatile"),
+                       ("volatile_rmse", "RMSE_volatile"))
+}
+
+
+VARIABLE_SHORT = {
+    **C.TARGET_SHORT, "Idx_SnPVIX": "VIX", "USEPUINDXD": "EPU", "GPRD": "GPR", "GPRD_ACT": "GPR-Acts",
+    "GPRD_THREAT": "GPR-Threats", "N10D": "GPR-N10D", "Com_Petronet_Gasoline_92RON": "92RON",
+    "Com_Petronet_HSFO_180cst_3_5pct": "HSFO180", "Com_Petronet_Kerosene": "Kerosene", "Com_Petronet_Naphtha": "Naphtha",
+}
+
+
+def data_name(config: dict) -> str:
+    """The run's data folder name; it decides which variables the run's solutions can read."""
+    return str(config.get("data_dir") or "data").rstrip("/").rsplit("/", 1)[-1]
+
+
+@functools.lru_cache(maxsize=None)
+def variables(data: str) -> tuple[str, ...]:
+    """Columns of harf_task/<data>/df.csv except dt (empty when the file is missing)."""
+    try:
+        with (ROOT / "harf_task" / ("data14" if data in FAIR_DATA else data) / "df.csv").open() as f:
+            return tuple(c for c in f.readline().strip().split(",") if c != "dt")
+    except OSError:
+        return ()
+
+
+def variables_label(data: str) -> str:
+    label = f"{len(variables(data))} variables" if variables(data) else data
+    return f"{label} on {data}" if data in FAIR_DATA else label
 
 
 def newest(pattern: str) -> Path | None:
@@ -91,7 +195,9 @@ def newest(pattern: str) -> Path | None:
 
 
 def short_id(node_id: str | None) -> str:
-    return (node_id or "")[:8]
+    """First 8 characters; a suffix such as `_prone` is kept, or a pruned node would look like its original."""
+    head, sep, suffix = (node_id or "").partition("_")
+    return head[:8] + sep + suffix
 
 
 def fmt_dur(seconds: float | None) -> str:
@@ -115,12 +221,17 @@ def node_kind(node: dict) -> str:
         return "seed"
     if str(node.get("prompt_input") or "").startswith("Carried from"):
         return "carried"
-    return node.get("stage") or "?"
+    stage = node.get("stage") or "?"
+    if stage.startswith("tournament_"):
+        return "M2-" + SLOT_SHORT.get(stage.removeprefix("tournament_"), stage)
+    return stage
 
 
 def node_score(node: dict) -> float | None:
     if node.get("is_buggy") is not False:
         return None
+    if node.get("data") == "val260":
+        return node.get("raw_mae")
     return (node.get("metric") or {}).get("value")
 
 
@@ -149,7 +260,8 @@ def node_metrics(node: dict) -> dict:
         out = str(node.get("analysis") or "")
     block = out[out.rfind(marker):] if marker in out else ""
     found = {}
-    for key, rx in METRIC_RES.items():
+    patterns = NESTED_METRIC_RES if "Metric | pre208 | val52" in block else METRIC_RES
+    for key, rx in patterns.items():
         m = rx.search(block)
         if m:
             found[key] = float(m.group(1))
@@ -164,7 +276,10 @@ class LogTail:
         self.offset = None
         self.progress: dict | None = None
         self.events: collections.deque = collections.deque(maxlen=200)
+        self.lines: collections.deque = collections.deque(maxlen=200)  # every timestamped line
         self.rate_limits = 0
+        self.mode: str | None = None  # the llm_mode and role -> (model, effort) of the last [mode] line
+        self.routes: dict[str, tuple[str, str]] = {}
 
     def poll(self):
         if self.path is None or not self.path.exists():
@@ -172,6 +287,13 @@ class LogTail:
         size = self.path.stat().st_size
         if self.offset is None:
             self.offset = max(0, size - LOG_TAIL_BYTES)
+            if self.offset:  # the [mode] line is written at start: look for it once in the part not tailed
+                with self.path.open("rb") as f:
+                    for raw in f:
+                        if b"[mode]" in raw:
+                            self._mode(raw.decode("utf-8", "replace"))
+                        if f.tell() >= self.offset:  # the tail starts here (the line cut by it is ours)
+                            break
         if size < self.offset:
             self.offset = 0
         if size == self.offset:
@@ -189,8 +311,11 @@ class LogTail:
         if not m:
             return
         ts, level, msg = m.groups()
+        self.lines.append((ts[11:], level, msg))
         if "429" in msg or "rate limit" in msg.lower():
             self.rate_limits += 1
+        if "[mode]" in msg:
+            self._mode(msg)
         p = PROGRESS_RE.search(msg)
         if p:
             done, cap, running = p.groups()
@@ -198,6 +323,18 @@ class LogTail:
             return
         if level in ("ERROR", "CRITICAL") or any(mark in msg for mark in EVENT_MARKS):
             self.events.append((ts[11:], level, msg))
+
+    def _mode(self, text: str):
+        m = MODE_RE.search(text)
+        if not m:
+            return
+        routes = {}
+        for token in m[2].split():
+            role, _, route = token.partition("=")
+            model, _, effort = route.rpartition("/")
+            if role and model:
+                routes[role] = (model, effort)
+        self.mode, self.routes = m[1], routes  # the last [mode] line wins (a resumed run logs it again)
 
 
 class Snapshot:
@@ -256,7 +393,7 @@ class ScoreChart:
             return
         rows = max(3, (options.height or 13) - 3)  # data rows; then the worse/failed lane and the x-axis
         y0 = min(v for _, v in self.points)
-        y1 = max(self.best_line[0][1], self.ref or -1e9)
+        y1 = max(self.best_line[0][1] if self.best_line else self.points[0][1], self.ref or -1e9)
         if y1 - y0 < 1e-9:
             y0, y1 = y0 - max(1e-3, abs(y0) * 0.005), y1 + max(1e-3, abs(y1) * 0.005)
         y0 -= (y1 - y0) * 0.02  # a little headroom above the best
@@ -270,7 +407,9 @@ class ScoreChart:
         def cy(value):  # row 0 = best (top)
             return min(rows - 1, max(0, round((value - y0) / span * (rows - 1))))
 
-        labels: dict[int, tuple[str, str]] = {cy(self.best_line[-1][1]): (f"{self.best_line[-1][1]:.{digits + 1}f}", "bold green")}
+        labels: dict[int, tuple[str, str]] = {}
+        if self.best_line:
+            labels[cy(self.best_line[-1][1])] = (f"{self.best_line[-1][1]:.{digits + 1}f}", "bold green")
         if self.ref and y0 <= self.ref <= y1:
             labels.setdefault(cy(self.ref), ("base", "grey50"))
         t = math.ceil(y0 / tick) * tick
@@ -351,6 +490,27 @@ class ScoreChart:
         yield Text("step".rjust(gutter - 1) + " " + "".join(xlabels), style="dim")
 
 
+class LogView:
+    """The newest log lines that fit the panel, one row each (long lines cut, continuation lines dropped)."""
+
+    STYLE = {"ERROR": "red", "CRITICAL": "bold red", "WARNING": "yellow"}
+
+    def __init__(self, lines):
+        self.lines = list(lines)
+
+    def __rich_console__(self, console, options):
+        if not self.lines:
+            yield Text("no log lines yet", style="dim")
+            return
+        for ts, level, msg in self.lines[-max(1, options.height or 12):]:
+            style = self.STYLE.get(level, "")
+            if not style and any(mark in msg for mark in ("✅", "New best", "🏁")):
+                style = "green"
+            line = Text(f"{ts} ", style="dim", no_wrap=True, overflow="ellipsis")
+            line.append(msg, style=style)
+            yield line
+
+
 def run_label(name: str) -> str:
     """20261207_225239_harf_chronos2_step100 -> 12/07 22:52"""
     return f"{name[4:6]}/{name[6:8]} {name[9:11]}:{name[11:13]}"
@@ -367,11 +527,20 @@ def _with_parents(nodes: list[dict], parents: dict) -> list[dict]:
 class History:
     """Every earlier HARF run's nodes, numbered on one cumulative step axis (journals read via RunTable)."""
 
+    every = False  # False: only runs with the current run's variables
+
     def __init__(self, current: Path, table: "RunTable"):
         self.current = current.resolve()
         self.table = table
 
-    def combined(self, current_nodes: list[dict], current_parents: dict):
+    def current_data(self, config: dict) -> str:
+        """The run's data folder. A starting run has not saved its config yet: take the run before it."""
+        if config:
+            return data_name(config)
+        earlier = [r["data"] for r in self.table.runs() if r["name"] < self.current.name]
+        return earlier[-1] if earlier else data_name(config)
+
+    def combined(self, current_nodes: list[dict], current_parents: dict, current_data: str):
         """(unique nodes with a cumulative "gstep", [(first gstep of each run, label)], total unique steps)
 
         A resumed run's journal holds every node of the run it resumed (same ids), so a node is counted
@@ -379,21 +548,91 @@ class History:
         """
         current = _with_parents([{**n, "harf": node_metrics(n)} for n in current_nodes], current_parents)
         by_step = lambda nodes: sorted(nodes, key=lambda n: n.get("step") or 0)  # noqa: E731
-        earlier = [(r["name"], by_step(r["nodes"])) for r in self.table.runs() if r["name"] < self.current.name]
+        earlier = [(r["name"], r["data"], by_step(r["nodes"])) for r in self.table.runs()
+                   if r["name"] < self.current.name and (self.every or r["data"] == current_data)]
         out, starts, offset, seen = [], [], 0, set()
-        runs = earlier + [(self.current.name, by_step(current))]
-        for name, nodes in runs:
+        runs = earlier + [(self.current.name, current_data, by_step(current))]
+        for name, data, nodes in runs:
             starts.append((offset + 1, run_label(name)))
             fresh = [n for n in nodes if n["id"] not in seen and node_kind(n) != "carried"]
             seen.update(n["id"] for n in nodes)
             for i, n in enumerate(fresh, 1):
-                out.append({**n, "gstep": offset + i, "run": name})
+                out.append({**n, "gstep": offset + i, "run": name, "data": data})
             offset += len(fresh)
         return out, starts, offset
 
 
+def keys_hint(history: History, data: str) -> str:
+    other = f"only {variables_label(data)}" if history.every else "all variable sets"
+    return f"[dim]1: history · 2: live · tab: switch · v: {other} · q: quit[/]"
+
+
+# Both fair modes share the val52 prefix. Older runs can also record eval and both periods together.
+GATE_RE = re.compile(r"val52 Full MAE [\d.]+ -> ([\d.]+) \(P better (\d+)%\)(?:; eval Full MAE [\d.]+ -> ([\d.]+) "
+                     r"\(P better (\d+)%\)(?:; both periods together P better (\d+)%)?)?")
+
+
+def gate_lines(current: list[dict], config: dict) -> list[Text]:
+    """The adoption gate in the live run: provisional nodes and the steps since the last progress."""
+    search = (config.get("agent") or {}).get("search") or {}
+    if not ((config.get("agent") or {}).get("ablation_gate") or {}).get("use"):
+        return []
+    provisional = [n for n in current if n.get("provisional")]
+    adopted = [n for n in current if "[ABLATION GATE - ADOPTED" in str(n.get("analysis") or "")]
+    lines = []
+    for n in sorted(provisional, key=lambda n: node_score(n) or 0):
+        text = str(n.get("analysis") or "")
+        m = GATE_RE.search(text[text.rfind("[ABLATION GATE - PROVISIONAL"):])
+        detail = f"val52 {m[1]} ({m[2]}%)" if m else ""
+        if m and m[3]:
+            detail = f"eval {m[3]} ({m[4]}%) · {detail} · both {m[5] or '?'}%"
+        lines.append(Text(f"◇ provisional {short_id(n['id'])}  {detail}", style="yellow", no_wrap=True,
+                          overflow="ellipsis"))
+    if not provisional:
+        lines.append(Text("◇ no provisional node", style="dim"))
+    last = max([n.get("step") or 0 for n in provisional + adopted], default=1)  # the seed is step 1
+    since, limit = max(0, len(current) - last), search.get("escalate_after")
+    if (search.get("anchor") or {}).get("use") and limit:
+        escalated = since >= limit
+        lines.append(Text(f"{since} steps without progress · " + ("ESCALATED: larger changes / combining near-misses"
+                                                                   if escalated else f"escalates at {limit}"),
+                          style="bold yellow" if escalated else ""))
+    else:
+        lines.append(Text(f"{since} steps without progress"))
+    return lines
+
+
+ENGINE_MODES = (("mode1", "Mode 1"), ("mode2_tournament", "Mode 2"), ("mode2_post_fusion", "post-fusion"))
+SLOT_SHORT = {"orthodox_1": "O1", "orthodox_2": "O2", "moonshot": "MS"}
+SLOT_MARK = {"queued": "…", "running": "▶", "done": "✓", "failed": "✗"}
+
+
+def engine_lines(run_dir: Path, current: list[dict], config: dict) -> list[Text]:
+    """The dual engine: which mode the live run is in, and how many nodes / adoptions each mode has."""
+    search = (config.get("agent") or {}).get("search") or {}
+    if not (search.get("tournament") or {}).get("use"):
+        return []
+    try:
+        state = json.loads((run_dir / "logs" / "tournament_state.json").read_text())
+    except (OSError, ValueError):
+        state = {}
+    if state.get("mode") == "mode2_tournament":
+        slots = " ".join(f"{SLOT_SHORT.get(s, s)}{SLOT_MARK.get(v, '?')}" for s, v in (state.get("slots") or {}).items())
+        lines = [Text(f"MODE 2: Tournament R{state.get('round')} [{slots}]", style="bold magenta")]
+    else:
+        done = f" · {state['round']} tournament round(s) so far" if state.get("round") else ""
+        lines = [Text(f"MODE 1: Incremental{done}", style="bold cyan")]
+    parts = []
+    for mode, label in ENGINE_MODES:
+        group = [n for n in current if (n.get("engine_mode") or "mode1") == mode and n.get("step") != 1]  # 1: the seed
+        adopted = sum("[ABLATION GATE - ADOPTED" in str(n.get("analysis") or "") for n in group)
+        if group or mode != "mode2_post_fusion":
+            parts.append(f"{label} {adopted}/{len(group)}")
+    return lines + [Text("adopted/nodes: " + " · ".join(parts))]
+
+
 def delta_text(value: float | None, base: float) -> Text:
-    if value is None:
+    if value is None or math.isnan(base):
         return Text("-", style="dim")
     d = value - base
     return Text(f"{d:+.4f}", style="green" if d < -EPS else ("red" if d > EPS else "dim"))
@@ -402,7 +641,10 @@ def delta_text(value: float | None, base: float) -> Text:
 def build(snap: Snapshot, log: LogTail, history: History) -> Layout:
     now = time.time()
     current = [n for n in snap.nodes if n.get("stage") != "root"]
-    nodes, starts, total = history.combined(current, snap.parents)
+    data = history.current_data(snap.config)
+    set_base(snap.run_dir, data)
+    nodes, starts, total = history.combined(current, snap.parents, data)
+    scope = "all variable sets" if history.every else variables_label(data)
     prog = log.progress or {}
 
     # ---- header
@@ -417,16 +659,17 @@ def build(snap: Snapshot, log: LogTail, history: History) -> Layout:
     for _ in range(4):
         header.add_column()
     header.add_row(
-        Text(f"MLEvolve HARF · {len(starts)} runs since {dt.datetime.fromtimestamp(first):%m/%d %H:%M}", style="bold"),
+        Text(f"MLEvolve HARF · {scope} · {len(starts)} runs since {dt.datetime.fromtimestamp(first):%m/%d %H:%M}",
+             style="bold"),
         Text(f"elapsed {fmt_dur(now - first)}"),
-        Text(f"baseline Full MAE {BASE['full']:.6f} · Volatile {BASE['volatile']:.4f}"),
+        Text(base_label(data)),
         Text(time.strftime("%H:%M:%S"), justify="right"),
     )
     bar = ProgressBar(total=max(cap, 1), completed=min(len(current), cap or len(current)), width=30)
     header.add_row(
         Text(f"{total} steps total ({len(nodes)} solutions)"),
         Group(Text(f"live run {run_label(snap.run_dir.name)}: {len(current)}/{cap}"), bar),
-        Text(f"running {prog.get('running', '-')}"),
+        Text(f"running {prog.get('running', '-')}" + (f" · {stage}" if (stage := stage_text(snap.run_dir)) else "")),
         Text(f"{last_hour} nodes in last hour · 1 per {fmt_dur(avg_gap)}", justify="right"),
     )
 
@@ -473,13 +716,13 @@ def build(snap: Snapshot, log: LogTail, history: History) -> Layout:
         failed=[n["gstep"] for n in nodes if node_score(n) is None],
         best_line=[(n["gstep"], node_score(n)) for n in improvements],
         boundaries=[start for start, _ in starts[1:]],
-        ref=BASE["full"],
+        ref=base_ref(),
     )
     chart_panel = Panel(
         chart, title_align="left",
         title="Full MAE (up = better)  [cyan]●[/] node  [bold bright_green]◆[/] SOTA  [green]━[/] best  "
               "[grey50]┄[/] base  [yellow]┊[/] run  [dim cyan]▾[/] worse  [red]x[/] fail",
-        subtitle="[dim]1: history · 2: live · tab: switch · q: quit[/]", subtitle_align="right",
+        subtitle=keys_hint(history, data), subtitle_align="right",
     )
 
     # ---- recent nodes
@@ -520,13 +763,15 @@ def build(snap: Snapshot, log: LogTail, history: History) -> Layout:
                and (n["harf"].get("volatile") or 1e9) < BASE["volatile"] - EPS)
     stats_panel = Panel(
         Group(
+            *engine_lines(snap.run_dir, current, snap.config),  # first: the panel cuts what does not fit
+            *gate_lines(current, snap.config),
             stats,
             Text(f"branches {len(branches)} (active last 1h: {len(active)})"),
             Text(f"beat baseline on Full AND Volatile: {both}", style="green" if both else ""),
             Text(f"429 lines (live log) {log.rate_limits}"),
             Text("best* = feasible only (inside the guardrails)", style="dim"),
         ),
-        title="stats · all runs", title_align="left",
+        title=f"stats · {scope}", title_align="left",
     )
 
     # ---- events (live log only)
@@ -542,7 +787,7 @@ def build(snap: Snapshot, log: LogTail, history: History) -> Layout:
         Layout(Panel(header, box=box.HEAVY), name="header", size=4),
         Layout(name="top", size=17),
         Layout(chart_panel, name="chart", ratio=2, minimum_size=12),
-        Layout(name="mid", ratio=1, minimum_size=12),
+        Layout(name="mid", ratio=1, minimum_size=14),
         Layout(events_panel, name="events", size=8),
     )
     layout["top"].split_row(Layout(sota_panel, ratio=2), Layout(trend_panel, ratio=3))
@@ -554,15 +799,7 @@ def build(snap: Snapshot, log: LogTail, history: History) -> Layout:
 # History view: one row per run, the pruning stage, and how big the code got
 # ---------------------------------------------------------------------------
 TASK = ROOT / "harf_task"
-PRUNING = ROOT / "pruning"
-TMUX_LOG_RE = re.compile(r"tmux_harf_evolve_(\d{8}_\d{6})\.log$")
-
-
-def _stamp(name: str) -> float | None:
-    try:
-        return dt.datetime.strptime(name[:15], "%Y%m%d_%H%M%S").timestamp()
-    except ValueError:
-        return None
+TOP_N = 15  # leaderboard rows
 
 
 def _line_count(path: Path) -> int | None:
@@ -571,12 +808,6 @@ def _line_count(path: Path) -> int | None:
             return sum(1 for _ in f)
     except OSError:
         return None
-
-
-def _tail(path: Path, size: int = 64 << 10) -> str:
-    with path.open("rb") as f:
-        f.seek(max(0, path.stat().st_size - size))
-        return f.read().decode("utf-8", "replace")
 
 
 def _short_seed(path: str | None) -> str:
@@ -605,6 +836,7 @@ class RunTable:
                 n.pop(key, None)
         return {
             "name": run.name,
+            "data": data_name(config),
             "cap": int((config.get("agent") or {}).get("steps") or 0),
             "seed": _short_seed((config.get("init_solution") or {}).get("path")),
             "resume_from": Path(str(config.get("resume_from"))).name if config.get("resume_from") else None,
@@ -632,162 +864,154 @@ class RunTable:
         return out
 
 
-def failed_launches(run_names: list[str]) -> list[dict]:
-    """tmux launcher logs with no run directory next to them: the launch died before the search began."""
-    stamps = [t for t in (_stamp(n) for n in run_names) if t]
-    out = []
-    for log in sorted(RUNS.glob("tmux_harf_evolve_*.log")):
-        m = TMUX_LOG_RE.search(log.name)
-        t = _stamp(m.group(1)) if m else None
-        if t is None or any(0 <= s - t <= 10 for s in stamps):
-            continue
-        text = _tail(log)
-        err = next((ln.strip() for ln in reversed(text.splitlines())
-                    if re.search(r"(Error|Exception|Traceback)", ln)), "no run directory")
-        err = re.sub(r"^.*?\.(?=\w+(Error|Exception):)", "", err)  # omegaconf.errors.ConfigKeyError -> ConfigKeyError
-        out.append({"time": t, "label": dt.datetime.fromtimestamp(t).strftime("%m/%d %H:%M"), "error": err})
-    return out
+SINGLE_PROVIDER_MODES = ("claude", "duet")  # run.py checks every role of these modes uses that one CLI
+CLI_STYLE = {"claude": "#d97757", "codex": "green", "agy": "dodger_blue1", "duet": "magenta"}
 
 
-def md_tables(text: str) -> list[tuple[str, list[list[str]]]]:
-    """Every markdown table in text as (nearest heading above it, rows incl. header row)."""
-    out, heading, rows = [], "", []
-    for line in text.splitlines() + [""]:
-        s = line.strip()
-        if s.startswith("|"):
-            cells = [c.strip() for c in s.strip("|").split("|")]
-            if not all(set(c) <= set("-: ") for c in cells):
-                rows.append(cells)
-            continue
-        if rows:
-            out.append((heading, rows))
-            rows = []
-        if s.startswith("#"):
-            heading = s.lstrip("#").strip()
-    return out
+def infer_cli(model: str) -> str:
+    """The CLI a model runs on when the role names none (same rule as llm/cli_backend.py resolve_cli)."""
+    m = (model or "").lower()
+    if m.startswith("gemini"):
+        return "agy"
+    if m.startswith("claude") or m in ("sonnet", "opus", "haiku"):
+        return "claude"
+    if m.startswith(("gpt", "o1", "o3", "o4")):
+        return "codex"
+    return "?"
 
 
-def _num(text: str) -> float | None:
-    try:
-        return float(text)
-    except (TypeError, ValueError):
-        return None
+def llm_routes(config: dict, log: LogTail) -> tuple[str, str, list[tuple[str, str, str, str]]]:
+    """(llm_mode, fallback chain, [(role, model, effort, cli)]) of the run on screen.
+
+    model/effort come from the log's [mode] line, which is what the run applied (effort caps included); the saved
+    config (written after the first step) gives an explicit `cli:` and covers runs from before that line."""
+    models = (config.get("agent") or {}).get("models") or {}
+    mode = log.mode or str(config.get("llm_mode") or "mixed")
+    fallback = config.get("cli_fallback")  # unknown ("") until the run saves its config
+    fallback = "" if "cli_fallback" not in config else "default" if fallback is None else (str(fallback) or "none")
+    roles = list(log.routes) or [role for role, rc in models.items() if rc]
+    rows = []
+    for role in roles:
+        rc = models.get(role) or {}
+        model, effort = log.routes.get(role) or (str(rc.get("model") or "?"), str(rc.get("effort") or "medium"))
+        cli = str(rc.get("cli") or "").lower()
+        if cli in ("", "auto", "none"):
+            cli = mode if mode in SINGLE_PROVIDER_MODES else infer_cli(model)
+        rows.append((role, model, effort, cli))
+    return mode, fallback, rows
 
 
-def build_history(snap: Snapshot, history: History, table: RunTable) -> Layout:
+ROUTE_HEADERS = ("role", "model", "effort")  # the CLI shows as the model's color (CLI_STYLE)
+
+
+def _route_widths(rows: list[tuple[str, str, str, str]]) -> list[int]:
+    return [max(len(h), *(len(r[i]) for r in rows)) for i, h in enumerate(ROUTE_HEADERS)]
+
+
+def route_groups(rows: list[tuple[str, str, str, str]], width: int) -> int:
+    """How many role/model/effort groups (up to 4) fit side by side, names whole, on a terminal this wide."""
+    if not rows:
+        return 1
+    group = sum(_route_widths(rows)) + len(ROUTE_HEADERS)  # a space after each column
+    fits = [k for k in range(1, 5) if k * group + (k - 1) * 2 + 4 <= width]  # "│ " between groups; the border
+    return max(fits, default=1)
+
+
+def routing_table(rows: list[tuple[str, str, str, str]], groups: int):
+    """One line per role, the roles in config order flowing down and then across `groups` column groups."""
+    if not rows:
+        return Text("no routing recorded yet (logs/MLEvolve.log [mode] line or logs/config.yaml)", style="dim")
+    table = Table(box=None, expand=True, pad_edge=False, padding=(0, 1, 0, 0), header_style="bold dim")
+    widths = _route_widths(rows)
+    for g in range(groups):
+        if g:
+            table.add_column("", width=1, no_wrap=True, style="dim")
+        for header, width in zip(ROUTE_HEADERS, widths):
+            table.add_column(header, no_wrap=True, overflow="ellipsis", min_width=width)
+    height = math.ceil(len(rows) / groups)
+    for i in range(height):
+        cells = []
+        for g in range(groups):
+            if g:
+                cells.append("│")
+            j = g * height + i
+            if j < len(rows):
+                role, model, effort, cli = rows[j]
+                cells += [role, Text(model, style=CLI_STYLE.get(cli, "")), effort]
+            else:
+                cells += ["", "", ""]
+        table.add_row(*cells)
+    return table
+
+
+def build_history(snap: Snapshot, log: LogTail, history: History, table: RunTable, term_width: int = 160) -> Layout:
     now = time.time()
     current = [n for n in snap.nodes if n.get("stage") != "root"]
-    nodes, starts, total = history.combined(current, snap.parents)
+    data = history.current_data(snap.config)
+    set_base(snap.run_dir, data)
+    nodes, starts, total = history.combined(current, snap.parents, data)
+    scope = "all variable sets" if history.every else variables_label(data)
     runs = table.runs()
     first = min((t for t in (parse_time(n.get("created_time")) for n in nodes) if t), default=now)
 
-    # ---- runs: count each node only in the run that produced it; ★ marks a new all-time record
-    tbl = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False)
-    for col, just in [("#", "right"), ("start", "left"), ("run", "left"), ("from", "left"), ("new", "right"),
-                      ("ok", "right"), ("infeas", "right"), ("bug", "right"), ("best MAE", "right"),
-                      ("Δ record", "right"), ("vol", "right"), ("lines", "right"), ("time", "right"),
-                      ("end", "left")]:
-        tbl.add_column(col, justify=just, no_wrap=True, min_width=max(3, len(col)))
-    seen, record, index = set(), BASE["full"], {}
-    rows = [("run", r["name"], r) for r in runs] + \
-           [("fail", dt.datetime.fromtimestamp(f["time"]).strftime("%Y%m%d_%H%M%S"), f)
-            for f in failed_launches([r["name"] for r in runs])]
-    for i, (kind, _, r) in enumerate(sorted(rows, key=lambda x: x[1]), 1):
-        if kind == "fail":
-            tbl.add_row(str(i), r["label"], Text("launch", style="red"), "", "", "", "", "", "-", "", "", "", "",
-                        Text("✗ " + r["error"], style="red"))
-            continue
-        index[r["name"]] = i
-        fresh = [n for n in r["nodes"] if n["id"] not in seen]
-        seen.update(n["id"] for n in r["nodes"])
-        ok = [n for n in fresh if node_score(n) is not None]
-        feas = [n for n in ok if best_score(n) is not None]
-        best = min(feas, key=best_score, default=None)
-        score = best_score(best) if best else None
-        new_record = score is not None and score < record - EPS
-        delta = Text("-", style="dim")
-        if score is not None:
-            gap = score - record
-            delta = Text(f"{gap:+.4f}" if abs(gap) > EPS else "±0", style="bold green" if new_record else "dim")
-        if new_record:
-            record = score
-        vol = best["harf"].get("volatile") if best else None
-        t0 = min((t for t in (parse_time(n.get("created_time")) for n in fresh) if t), default=None)
-        t1 = max((t for t in (parse_time(n.get("finish_time")) for n in fresh) if t), default=None)
-        if len(r["nodes"]) >= r["cap"] > 0:
-            end = Text("✓ done", style="green")
-        elif now - r["mtime"] < 900:
-            end = Text(f"▶ running {len(r['nodes'])}/{r['cap']}", style="bold cyan")
-        else:
-            end = Text(f"■ stopped {len(r['nodes'])}/{r['cap']}", style="yellow")
-        source = (f"↻ #{index.get(r['resume_from'], '?')}" if r["resume_from"] else r["seed"])
-        tbl.add_row(
-            str(i), run_label(r["name"]), r["name"][16:].removeprefix("harf_chronos2_"),
-            Text(source, style="magenta" if r["resume_from"] else ("" if source == "baseline" else "cyan")),
-            str(len(fresh)), str(len(ok)), str(len(ok) - len(feas)), str(len(fresh) - len(ok)),
-            Text(("★ " if new_record else "") + (f"{score:.4f}" if score is not None else "-"),
-                 style="bold green" if new_record else ""),
-            delta, f"{vol:.2f}" if vol else "-", str(r["lines"] or "-"),
-            fmt_dur(t1 - t0) if t0 and t1 else "-", end,
-            style="on grey11" if new_record else "",
+    # ---- leaderboard: every unique feasible node of the runs in scope, best Full MAE first
+    feasible = [n for n in nodes if best_score(n) is not None]
+    listed = feasible + [n for n in nodes if n.get("provisional") and node_score(n) is not None]
+    ranked = sorted(listed, key=lambda n: (node_score(n), n["gstep"]))[:TOP_N]
+    board = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False, collapse_padding=True)
+    # min widths keep the hash and the numbers whole on a narrow terminal; only run/kind shrink
+    for col, just, width in [("#", "right", 2), ("id", "left", 8), ("Full MAE", "right", 8), ("Δbase", "right", 7),
+                             ("vol", "right", 6), ("RMSE", "right", 6), ("run", "left", 4), ("step", "right", 9),
+                             ("kind", "left", 4), *([("vars", "right", 4)] if history.every else [])]:
+        board.add_column(col, justify=just, no_wrap=True, min_width=width, ratio=1 if col == "run" else None,
+                         style="bold magenta" if col == "id" else None)
+    mae_leader = min(feasible, key=lambda n: (best_score(n), n["gstep"]), default=None)
+    for i, n in enumerate(ranked, 1):
+        score, m = node_score(n), n["harf"]
+        live = n["run"] == snap.run_dir.name
+        board.add_row(
+            str(i), short_id(n["id"]), f"{score:.6f}", delta_text(score, BASE["full"]),
+            f"{m['volatile']:.3f}" if m.get("volatile") else "-",
+            f"{m['rmse']:.4f}" if m.get("rmse") else "-",
+            Text.assemble(("▶ " if live else "  ", "bold cyan"),
+                          f"{run_label(n['run'])} {n['run'][16:].removeprefix('harf_chronos2_')}"),
+            f"{n['gstep']} (r{n.get('step')})", node_kind(n) + (" ◇" if n.get("provisional") else ""),
+            *([str(len(variables(n["data"])) or "-")] if history.every else []),
+            style="bold green" if n is mae_leader else ("yellow" if n.get("provisional") else ""),
         )
-    runs_panel = Panel(
-        tbl, title_align="left",
-        title=f"runs · {total} unique nodes · record {record:.6f} (baseline {BASE['full']:.6f}, "
-              f"{(record - BASE['full']) / BASE['full']:+.1%})",
-        subtitle="[dim]from: seed file or ↻ #n = resumed run n · new: nodes first made here · "
-                 "best: feasible only · ★ = new record[/]",
+    if feasible:
+        top = best_score(mae_leader)
+        delta = "" if base_ref() is None else f" ({(top - BASE['full']) / BASE['full']:+.1%})"
+        board_title = (f"lowest Full MAE {top:.6f}{delta} · {scope} · {len(feasible)} feasible of {total} unique nodes")
+    else:
+        board_title = f"leaderboard · {scope} · no feasible node yet ({total} unique nodes)"
+    try:
+        champion_id = (snap.run_dir / "workspace" / "best_solution" / "node_id.txt").read_text().strip()
+    except OSError:
+        champion_id = ""
+    champion_label = f"run champion {short_id(champion_id)} · " if champion_id else ""
+    board_panel = Panel(
+        board if ranked else Text("no feasible node yet", style="dim"), title=board_title, title_align="left",
+        subtitle=f"[dim]{champion_label}feasible (inside guardrails) and [yellow]◇[/] provisional · Δbase vs {base_label(data)} · "
+                 "step = global (r = in-run) · [bold cyan]▶[/] live run[/]",
         subtitle_align="right",
     )
 
-    # ---- pruning
-    prune_parts: list = []
-    summary = PRUNING / "loo_results" / "bundles_summary.md"
-    if summary.exists():
-        text = summary.read_text()
-        adopted = re.search(r"Bundle ([A-Z]) 채택", text)
-        adopted = adopted.group(1) if adopted else None
-        tables = md_tables(text)
-        metric = next((rows for _, rows in tables if rows and "Full MAE" in rows[0]), None)
-        if metric:
-            head = metric[0]
-            col = {name: head.index(name) for name in head}
-            bt = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False)
-            for c in ("model", "Full MAE", "Δ", "Vol MAE", "RMSE", ""):
-                bt.add_column(c, justify="left" if c in ("model", "") else "right", no_wrap=True)
-            for row in metric[1:]:
-                name = row[0]
-                pick = name == adopted
-                d = _num(row[col.get("Δ Full MAE", 0)])
-                bt.add_row(
-                    Text(name, style="bold green" if pick else ""), row[col["Full MAE"]],
-                    Text(f"{d:+.4f}" if d is not None else "-", style="green" if d and d < 0 else ("red" if d and d > 0 else "dim")),
-                    row[col.get("Vol MAE", 0)], row[col.get("Full RMSE", 0)],
-                    Text("◀ adopted", style="bold green") if pick else "",
-                )
-            prune_parts.append(bt)
-        complexity = next((rows for _, rows in tables if rows and "복잡도" in rows[0][0]), None)
-        if complexity:
-            lines = {row[0]: row for row in complexity[1:]}
-            parts = [f"{k.replace('num_', '').replace('code_', '')} {lines[k][1]}→{lines[k][2]}"
-                     for k in ("code_lines", "num_branches", "num_env_switches") if k in lines]
-            prune_parts.append(Text("complexity  " + " · ".join(parts), style="cyan"))
-    loo = PRUNING / "loo_results" / "summary.md"
-    if loo.exists():
-        groups = {h: rows[1:] for h, rows in md_tables(loo.read_text()) if rows and rows[0][0] == "실험"}
-        named = [("immediate", "즉시"), ("low-impact", "저기여"), ("core", "핵심")]
-        counts = [f"{label} {sum(len(v) for h, v in groups.items() if key in h)}" for label, key in named]
-        core = next((v for h, v in groups.items() if "핵심" in h), [])
-        prune_parts.append(Text(f"LOO {sum(len(v) for v in groups.values())} ablations: " + " · ".join(counts)))
-        if core:
-            top = sorted(core, key=lambda r: -(_num(r[1]) or 0))[:4]
-            prune_parts.append(Text("core keep: " + ", ".join(f"{r[0]} ({r[1]})" for r in top), style="dim"))
-    stage0 = PRUNING / "stage0_clean.py"
-    if stage0.exists():
-        prune_parts.insert(0, Text(f"Stage 0 = {stage0.name} ({_line_count(stage0)} lines, "
-                                   f"{dt.datetime.fromtimestamp(stage0.stat().st_mtime):%m/%d %H:%M})", style="dim"))
-    prune_panel = Panel(Group(*prune_parts) if prune_parts else Text("no pruning results", style="dim"),
-                        title="pruning · pruning/loo_results", title_align="left")
+    # ---- LLM routing: which model each role of the run on screen calls
+    mode, fallback, routes = llm_routes(snap.config, log)
+    groups = route_groups(routes, term_width)
+    routing_panel = Panel(
+        routing_table(routes, groups), title_align="left",
+        title=f"LLM routing · {run_label(snap.run_dir.name)} {snap.run_dir.name[16:].removeprefix('harf_chronos2_')}"
+              f" · mode {mode}{f' · fallback {fallback}' if fallback else ''} · {len(routes)} roles",
+        subtitle=" ".join(f"[{style}]■[/] {cli}" for cli, style in CLI_STYLE.items()), subtitle_align="right",
+    )
+    routing_size = (math.ceil(len(routes) / groups) + 1 if routes else 1) + 2  # rows + header; the border
+
+    # ---- live log: the run in progress
+    log_panel = Panel(LogView(log.lines), title_align="left",
+                      title=f"log · {run_label(snap.run_dir.name)} {snap.run_dir.name[16:].removeprefix('harf_chronos2_')}"
+                            f" · {log.path.name if log.path else 'no log'}")
 
     # ---- seed files: how big the code grew, and which seeds a run has started from
     used = {r["seed"] for r in runs if not r["resume_from"]}
@@ -811,60 +1035,75 @@ def build_history(snap: Snapshot, history: History, table: RunTable) -> Layout:
         ScoreChart(points=[(n["gstep"], node_score(n)) for n in nodes if node_score(n) is not None],
                    failed=[n["gstep"] for n in nodes if node_score(n) is None],
                    best_line=[(n["gstep"], node_score(n)) for n in improvements],
-                   boundaries=[start for start, _ in starts[1:]], ref=BASE["full"]),
+                   boundaries=[start for start, _ in starts[1:]], ref=base_ref()),
         title="Full MAE (up = better)  [cyan]●[/] node  [bold bright_green]◆[/] feasible SOTA  [yellow]┊[/] run  "
               "[dim cyan]▾[/] worse  [red]x[/] fail",
-        title_align="left", subtitle="[dim]1: history · 2: live · tab: switch · q: quit[/]", subtitle_align="right",
+        title_align="left", subtitle=keys_hint(history, data), subtitle_align="right",
     )
 
     header = Table.grid(expand=True, padding=(0, 2))
-    for _ in range(3):
-        header.add_column()
+    header.add_column(no_wrap=True)
+    header.add_column(no_wrap=True, overflow="ellipsis", ratio=1)  # gives way first on a narrow terminal
+    header.add_column(no_wrap=True)
     header.add_row(
-        Text(f"HARF experiment history · {len(runs)} runs since {dt.datetime.fromtimestamp(first):%m/%d %H:%M}",
+        Text(f"HARF experiment history · {scope} · {len(starts)} runs since "
+             f"{dt.datetime.fromtimestamp(first):%m/%d %H:%M}",
              style="bold"),
-        Text(f"original HARF (2026-05-09) Full MAE {BASE['full']:.6f} · Volatile {BASE['volatile']:.4f}"),
+        Text(base_label(data)),
         Text(time.strftime("%H:%M:%S"), justify="right"),
     )
+    names = variables(data)
+    listed = ", ".join(VARIABLE_SHORT.get(v, v) for v in names) if len(names) <= 20 else f"harf_task/{data}/df.csv"
+    stage = stage_text(snap.run_dir)
+    live_variables = Text(f"live run{' · ' + stage + ' ·' if stage else ''} may use {variables_label(data)}: {listed}",
+                          style="cyan", no_wrap=True, overflow="ellipsis")
 
     layout = Layout()
     layout.split_column(
-        Layout(Panel(header, box=box.HEAVY), name="header", size=3),
-        Layout(runs_panel, name="runs", size=len(rows) + 6),
+        Layout(Panel(Group(header, live_variables), box=box.HEAVY), name="header", size=4),
+        Layout(board_panel, name="board", size=max(len(ranked), 1) + 6),
+        Layout(routing_panel, name="routing", size=routing_size),
         Layout(name="mid", size=15),
         Layout(chart_panel, name="chart", minimum_size=10),
     )
-    layout["mid"].split_row(Layout(prune_panel, ratio=3), Layout(seed_panel, ratio=2))
+    layout["mid"].split_row(Layout(log_panel, ratio=3), Layout(seed_panel, ratio=2))
     return layout
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--once", action="store_true", help="print one frame and exit")
-    parser.add_argument("--run", help="run directory name under runs/ (default: newest *_harf_*)")
+    parser.add_argument("--run", help="run directory name under runs/ (default: follow the newest *_harf_*)")
     parser.add_argument("--view", choices=["history", "live"], default="history", help="starting view")
+    parser.add_argument("--vars", choices=["live", "all"], default="live",
+                        help="runs to show: those with the live run's variables (default), or all")
     args = parser.parse_args()
+    History.every = args.vars == "all"
     interval = 2.0
 
     run_dir = RUNS / args.run if args.run else newest(RUN_GLOB)
     if run_dir is None or not run_dir.is_dir():
         sys.exit("no HARF run directory under runs/")
-    snap = Snapshot(run_dir.resolve())
-    log = LogTail(run_dir / "logs" / "MLEvolve.log")
-    snap.poll()
-    log.poll()
     table = RunTable()
-    history = History(snap.run_dir, table)
+
+    def open_run(path: Path):
+        snap = Snapshot(path.resolve())
+        log = LogTail(snap.run_dir / "logs" / "MLEvolve.log")
+        snap.poll()
+        log.poll()
+        return snap, log, History(snap.run_dir, table)
+
+    snap, log, history = open_run(run_dir)
     view = [args.view]
 
     def frame():
         if view[0] == "history":
-            return build_history(snap, history, table)
+            return build_history(snap, log, history, table, console.width)
         return build(snap, log, history)
 
     console = Console()
     if args.once:
-        console.print(frame(), height=max(console.height, 52))
+        console.print(frame(), height=max(console.height, 64))  # 52 + the LLM routing panel
         return
 
     fd = sys.stdin.fileno() if sys.stdin.isatty() else None
@@ -883,10 +1122,16 @@ def main():
                         view[0] = "history"
                     elif key == b"2":
                         view[0] = "live"
+                    elif key in (b"v", b"V"):
+                        History.every = not History.every
                     elif key == b"\t":
                         view[0] = "live" if view[0] == "history" else "history"
                 else:
                     time.sleep(interval)
+                if not args.run:  # follow a run started (or resumed) while the TUI is open
+                    latest = newest(RUN_GLOB)
+                    if latest and latest.name > snap.run_dir.name and (latest / "logs" / "MLEvolve.log").exists():
+                        snap, log, history = open_run(latest)
                 snap.poll()
                 log.poll()
                 live.update(frame(), refresh=True)
