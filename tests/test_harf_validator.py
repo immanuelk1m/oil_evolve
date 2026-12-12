@@ -23,17 +23,26 @@ from engine.validation.harf_validator import (
     format_harf_metrics_summary,
     validate_harf_submission,
 )
-from harf_runtime.constants import EXPECTED_ROWS, HORIZON, OIL_TARGETS
+from harf_runtime.constants import EVAL168_LEGACY_BASELINE, EXPECTED_ROWS, HORIZON, OIL_TARGETS
 
 DATA_DIR = ROOT / "harf_task" / "data"
-SEED_PATH = ROOT / "harf_task" / "seed_harf_baseline.py"
+SEED_PATH = ROOT / "harf_task" / "seed_harf_fair_baseline.py"
+LEGACY_SEEDS = [ROOT / "harf_task" / n for n in ("seed_harf_baseline.py", "seed_harf_pruned_clean.py",
+                                                 "seed_harf_prone14_sub.py")]
 
-# Minimal solution that follows the runtime contract
+# Minimal solution that follows the runtime contract and the PARAMS + HPO_SPACE contract
 GOOD = """from harf_runtime import finish, load_data, run_origins
+
+PARAMS = {"HISTORY_LENGTH": 16, "FIXED_K": 3, "POINT_DECAY": 0.96}
+HPO_SPACE = {
+    "HISTORY_LENGTH": {"kind": "cat", "choices": [8, 16, 32]},
+    "FIXED_K": {"kind": "int", "low": 1, "high": 10},
+    "POINT_DECAY": {"kind": "float", "low": 0.8, "high": 1.0},
+}
 
 
 def build_inputs(origin_idx):
-    return CTX[origin_idx], FUT[origin_idx]
+    return frames(origin_idx, PARAMS["HISTORY_LENGTH"], PARAMS["FIXED_K"], PARAMS["POINT_DECAY"])
 
 
 def main():
@@ -54,9 +63,13 @@ def _with(extra_head: str = "", extra_body: str = "") -> str:
 
 def test_seeds_pass_ast_architecture_guardrail():
     assert check_harf_architecture_compliance(GOOD) == (True, [])
-    for path in (SEED_PATH, ROOT / "harf_task" / "seed_harf_pruned_clean.py"):
-        ok, violations = check_harf_architecture_compliance(path.read_text(encoding="utf-8"))
+    ok, violations = check_harf_architecture_compliance(SEED_PATH.read_text(encoding="utf-8"))
+    assert ok, f"{SEED_PATH.name} failed AST compliance: {violations}"
+    for path in LEGACY_SEEDS:  # written before the PARAMS + HPO_SPACE contract
+        code = path.read_text(encoding="utf-8")
+        ok, violations = check_harf_architecture_compliance(code, require_hpo_contract=False)
         assert ok, f"{path.name} failed AST compliance: {violations}"
+        assert not check_harf_architecture_compliance(code)[0]
 
 
 def test_ast_guardrail_blocks_forbidden_models_and_ensembles():
@@ -284,6 +297,7 @@ def test_harf_validator_separates_execution_valid_from_feasible_and_computes_pen
             reported_score=None,
             code=seed_code,
             enforce_guardrails=True,
+            baseline_metrics=EVAL168_LEGACY_BASELINE,
         )
         # Must stay execution_valid=True (no debug loop!), but feasible=False with penalized search_score
         assert val["execution_valid"] is True
