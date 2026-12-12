@@ -20,6 +20,9 @@ _STAGE_LABELS = {
     'evolution': 'evolution (intra-branch evolution)',
     'fusion': 'fusion (cross-branch fusion)',
     'debug': 'debug (bug fixing)',
+    'tournament_orthodox_1': 'tournament (orthodox 1)',
+    'tournament_orthodox_2': 'tournament (orthodox 2)',
+    'tournament_moonshot': 'tournament (moonshot)',
 }
 
 
@@ -44,26 +47,33 @@ def write_metric_file(filepath, node, metric_maximize: bool) -> None:
     Path(filepath).write_text("\n".join(lines) + "\n")
 
 
-def _write_node_artifacts(agent, node, code_dir: Path, submission_target: Path) -> None:
+def write_node_artifacts(workspace: Path, node, code_dir: Path, submission_target: Path, metric_maximize: bool) -> None:
     """solution.py, node_id.txt and metric.txt in code_dir; the node's submission copied to submission_target."""
     code_dir.mkdir(exist_ok=True, parents=True)
-    (code_dir / "solution.py").write_text(node.code)
-    (code_dir / "node_id.txt").write_text(str(node.id))
-    write_metric_file(code_dir / "metric.txt", node, agent.metric_maximize)
-    source = submission_file(agent.cfg.workspace_dir, node.id)
+    source = submission_file(workspace, node.id)
     if source.exists():
         submission_target.parent.mkdir(exist_ok=True, parents=True)
-        shutil.copy(source, submission_target)
+        tmp = submission_target.with_suffix(".tmp")
+        shutil.copyfile(source, tmp)
+        tmp.replace(submission_target)
     else:
         logger.warning(f"No submission file for node {node.id} at {source}")
+    metric = code_dir / "metric.txt"
+    tmp = metric.with_suffix(".tmp")
+    write_metric_file(tmp, node, metric_maximize)
+    tmp.replace(metric)
+    for path, value in ((code_dir / "solution.py", node.code), (code_dir / "node_id.txt", str(node.id))):
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(value, encoding="utf-8")
+        tmp.replace(path)
 
 
 def save_best_solution(agent, result_node) -> None:
     """Save best solution code, submission, and meta to disk (thread-safe via agent.save_node_lock)."""
     workspace = agent.cfg.workspace_dir
     with agent.save_node_lock:
-        _write_node_artifacts(agent, result_node, workspace / "best_solution",
-                              workspace / "best_submission" / "submission.csv")
+        write_node_artifacts(workspace, result_node, workspace / "best_solution",
+                             workspace / "best_submission" / "submission.csv", agent.metric_maximize)
 
 
 def update_top_candidates(agent, new_node: SearchNode) -> None:
@@ -106,7 +116,8 @@ def save_top_candidates(agent) -> None:
         for rank, node in enumerate(agent.top_candidates, start=1):
             rank_dir = agent.cfg.workspace_dir / "top_solution" / f"top{rank}"
             try:
-                _write_node_artifacts(agent, node, rank_dir, rank_dir / "submission.csv")
+                write_node_artifacts(agent.cfg.workspace_dir, node, rank_dir, rank_dir / "submission.csv",
+                                     agent.metric_maximize)
             except Exception as e:
                 logger.error(f"Failed to save top{rank} files for node {node.id}: {e}")
 

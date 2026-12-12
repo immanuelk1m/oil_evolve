@@ -31,6 +31,8 @@ def backpropagate(node: SearchNode, value: float, add_to_tree=True):
 def get_node_reward(agent, node: SearchNode):
     if getattr(node, "is_duplicate", False):
         return -0.5
+    if getattr(node, "provisional", False):
+        return 2.0  # better than the champion: the gate keeps it as a base
 
     if node.is_buggy is True or node.is_buggy is None:
         return -1.0
@@ -53,7 +55,9 @@ def get_node_reward(agent, node: SearchNode):
             if (node.parent and node.parent.metric and node.parent.metric.value is not None)
             else None
         )
-        if parent_val is not None:
+        if _far_behind_champion(agent, node):
+            reward -= 0.2  # beating its parent does not matter while the champion is out of reach
+        elif parent_val is not None:
             reward += 0.5 if gain(node.metric.value, parent_val, node.metric.maximize) > 0 else -0.2
         else:
             reward += 0.1
@@ -61,6 +65,18 @@ def get_node_reward(agent, node: SearchNode):
     if node.parent and node.parent.stage != "root" and node.parent.is_buggy is True:
         reward += 0.5
     return reward
+
+
+def _far_behind_champion(agent, node: SearchNode) -> bool:
+    from engine.node_selection import champion_node, comparison_score
+
+    anchor = agent.scfg.anchor
+    champ = champion_node(agent) if anchor.use else None
+    champ_score = comparison_score(agent, champ) if champ is not None else None
+    node_score = comparison_score(agent, node)
+    if champ_score is None or node_score is None:
+        return False
+    return node_score > champ_score + anchor.reward_margin
 
 
 def check_improvement(agent, cur_node: SearchNode, parent_node: SearchNode):
