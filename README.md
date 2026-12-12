@@ -11,6 +11,19 @@
 
 An agentic MLE (Machine Learning Engineering) system that automatically solves Kaggle-style ML competitions through Monte Carlo Graph Search (MCGS) with multi-agent collaboration. This is an advanced version based on [AutoMLGen](https://arxiv.org/abs/2510.08511). MLEvolve achieves **#1 on the [MLE-bench](https://github.com/openai/mle-bench) leaderboard** (65.3% medal rate, 12-hour budget) and obtains competitive results on mathematical optimization tasks.
 
+## HARF local inputs
+
+Keep the original `data/df.csv` and `original_run/fold_table.csv` beside the `MLEvolve/` checkout, in its parent directory. The links in `harf_task/data/` point to those files. From the repository root, prepare the 14-variable panel before running HARF or its tests:
+
+```bash
+uv sync --locked
+.venv/bin/python -m tools.make_data14
+```
+
+Repeat the second command when the original data or variable list changes. The derived panel, run workspaces, logs and checkpoints stay local.
+
+The [nested comparison](docs/nested_comparison.md) and its integration tests also require the historical run artifacts listed in `hpo/nested_historical.py`, the Phase 5 split and seed predictions, and the external `~/myoil/harf/analysis` adapters. These are not part of a fresh checkout.
+
 ## Timeline
 
 - **2026-10-15** — 🔥 We release **MLExpert**, a 35B MoE agentic model for autonomous MLE, achieving **72.7%** medal rate on MLE-Bench Lite. [[Paper](https://arxiv.org/abs/2610.22344)] [[Code](https://github.com/InternScience/MLExpert)] [[Model](https://huggingface.co/InternScience/MLExpert)]

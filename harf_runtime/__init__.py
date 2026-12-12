@@ -2,7 +2,7 @@
 
 A solution keeps only its model logic (features, retrieval, Chronos-2 input frames) and calls:
 
-    df, folds = load_data()                      # weekly panel from 2011-01-01 + the 168-origin fold table
+    df, folds = load_data()                      # weekly panel from 2011-01-01 + the fold table
     preds = run_origins(build_inputs, folds)     # build_inputs(origin_idx) -> (context_df, future_df)
     finish(df, folds, preds)                     # writes the submission, prints "Final Validation Score"
 
@@ -27,16 +27,16 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from harf_runtime.constants import EXPECTED_ROWS, HORIZON
+from harf_runtime.constants import CHRONOS_MODEL_ID, CHRONOS_REVISION, HORIZON
 from harf_runtime.constants import OIL_TARGETS as _TARGETS
 
 OIL_TARGETS = list(_TARGETS)  # solutions index DataFrames with it
 EPS = 1e-8
 START_DATE = "2011-01-01"
-CHRONOS_MODEL_ID = "amazon/chronos-2"
 CHRONOS_QUANTILE = 0.5
 SUBMISSION_ENV = "HARF_OUT_SUBMISSION"  # the executor points this at the node's own submission file
 DEFAULT_SUBMISSION = "submission/submission.csv"
+INPUT_ENV = "HARF_INPUT_DIR"  # optional data folder for runs outside a workspace; ./input always wins
 
 BuildInputs = Callable[[int], tuple[pd.DataFrame, pd.DataFrame]]
 
@@ -46,8 +46,12 @@ BuildInputs = Callable[[int], tuple[pd.DataFrame, pd.DataFrame]]
 
 
 def resolve_input_dir() -> Path:
-    """./input in a run workspace, else the task's data folder next to this package."""
-    candidates = (Path("input"), Path(__file__).resolve().parents[1] / "harf_task" / "data")
+    """./input in a run workspace, else $HARF_INPUT_DIR, else the task's data folder next to this package.
+
+    ./input comes first on purpose: a stray environment variable must not unseal a workspace's data."""
+    override = os.environ.get(INPUT_ENV)
+    candidates = (Path("input"), *([Path(override)] if override else []),
+                  Path(__file__).resolve().parents[1] / "harf_task" / "data")
     for directory in candidates:
         if all((directory / name).is_file() for name in ("df.csv", "fold_table.csv")):
             return directory
@@ -151,7 +155,7 @@ def gpu_count() -> int:
 
 
 def load_chronos_pipeline(gpu: int):
-    """A float32 Chronos-2 replica on one CUDA GPU. There is no CPU path."""
+    """A float32 replica of the pinned Chronos-2 revision on one CUDA GPU. There is no CPU path."""
     import torch
     from chronos import Chronos2Pipeline
 
@@ -160,7 +164,14 @@ def load_chronos_pipeline(gpu: int):
     # full-precision fp32 matmuls (no TF32), so GPU numerics stay at fp32 accuracy
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
-    return Chronos2Pipeline.from_pretrained(CHRONOS_MODEL_ID, device_map=f"cuda:{gpu}", torch_dtype=torch.float32)
+    offline = os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes")
+    return Chronos2Pipeline.from_pretrained(
+        CHRONOS_MODEL_ID,
+        revision=CHRONOS_REVISION,
+        local_files_only=offline,
+        device_map=f"cuda:{gpu}",
+        torch_dtype=torch.float32,
+    )
 
 
 def chronos_inputs(context_df: pd.DataFrame, future_df: pd.DataFrame) -> list[dict]:
@@ -192,7 +203,11 @@ def chronos_predict(pipe, inputs: list[dict], quantile: float = CHRONOS_QUANTILE
         cross_learning=True,
     )
     q = quantiles[0].numpy()  # [n_targets, HORIZON, 1], targets in OIL_TARGETS order
-    return {t: q[i, :HORIZON, 0].astype(float) for i, t in enumerate(OIL_TARGETS)}
+    forecasts = {}
+    for i, target in enumerate(OIL_TARGETS):
+        vals = q[i, :HORIZON, 0].astype(float)
+        forecasts[target] = np.where(np.isfinite(vals), np.maximum(vals, EPS), vals)
+    return forecasts
 
 
 def _gpu_worker(gpu: int, tasks, results) -> None:
@@ -300,7 +315,7 @@ def run_origins(build_inputs: BuildInputs, folds: pd.DataFrame, quantile: float 
 
 def finish(df: pd.DataFrame, folds: pd.DataFrame, preds: Sequence[dict[str, np.ndarray]],
            started: float | None = None) -> float:
-    """Write the 2,688-row submission and print the summary; returns Full MAE.
+    """Write the submission (one row per fold origin x target x horizon) and print the summary; returns Full MAE.
 
     The last printed line is `Final Validation Score: <MAE>`, which the search parses.
     """
@@ -316,7 +331,8 @@ def finish(df: pd.DataFrame, folds: pd.DataFrame, preds: Sequence[dict[str, np.n
                     "actual_price": float(df.loc[origin_idx + h, target]),
                 })
     out = pd.DataFrame(records)
-    assert len(out) == EXPECTED_ROWS, f"expected {EXPECTED_ROWS} rows, got {len(out)}"
+    expected_rows = len(folds) * len(OIL_TARGETS) * HORIZON
+    assert len(out) == expected_rows, f"expected {expected_rows} rows, got {len(out)}"
     assert np.isfinite(out["pred_price"]).all() and (out["pred_price"] > 0).all(), "bad predictions"
 
     path = Path(os.environ.get(SUBMISSION_ENV, DEFAULT_SUBMISSION))
