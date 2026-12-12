@@ -22,18 +22,32 @@ from config import _load_cfg
 from llm import FunctionSpec, generate, normalize_schema_for_codex, query, resolve_role_config
 
 
-EXPECTED_ROLES = {
-    "draft": ("gemini-4-neon", "high", "agy"),
+EXPECTED_ROLES = {  # Dual-Engine routing table (config.yaml agent.models)
+    "draft": ("gpt-6.3-astra", "high", "codex"),
     "planner": ("gemini-4-neon", "high", "agy"),
-    "evolution": ("gemini-4-neon", "high", "agy"),
+    "improve": ("gpt-6.3-astra", "high", "codex"),
+    "evolution": ("gpt-6.3-astra", "high", "codex"),
     "fusion": ("gemini-4-neon", "high", "agy"),
+    "aggregation_plan": ("gemini-4-neon", "high", "agy"),
     "aggregation": ("claude-opus-5-5", "high", "claude"),
-    "coder": ("claude-sonnet-5-5", "medium", "claude"),
-    "improve": ("gemini-4-neon", "medium", "agy"),
-    "debug": ("claude-sonnet-5-5", "medium", "claude"),
-    "code_review": ("claude-sonnet-5-5", "medium", "claude"),
-    "data_leakage": ("gpt-6.2-sol", "medium", "codex"),
-    "result_parse": ("claude-sonnet-5-5", "medium", "claude"),
+    "hillclimb_astra": ("gpt-6.3-astra", "high", "codex"),
+    "moonshot_plan": ("gpt-6.3-astra", "high", "codex"),
+    "coder": ("claude-opus-5-5", "medium", "claude"),
+    "coder_draft": ("claude-opus-5-5", "high", "claude"),
+    "coder_hillclimb": ("claude-opus-5-5", "high", "claude"),
+    "coder_explore": ("claude-opus-5-5", "high", "claude"),
+    "coder_surgical": ("claude-opus-5-5", "medium", "claude"),
+    "coder_surgical_complex": ("claude-opus-5-5", "high", "claude"),
+    "coder_light": ("claude-sonnet-5-5", "high", "claude"),
+    "coder_light_short": ("claude-sonnet-5-5", "high", "claude"),
+    "coder_fusion": ("claude-opus-5-5", "high", "claude"),
+    "debug": ("claude-opus-5-5", "high", "claude"),
+    "debug_1": ("claude-opus-5-5", "high", "claude"),
+    "debug_2": ("claude-opus-5-5", "high", "claude"),
+    "debug_3": ("claude-opus-5-5", "high", "claude"),
+    "code_review": ("gpt-6.3-astra", "high", "codex"),
+    "data_leakage": ("gpt-6.3-astra", "high", "codex"),
+    "result_parse": ("claude-sonnet-5-5", "high", "claude"),
 }
 
 
@@ -149,6 +163,8 @@ KST = ZoneInfo("Asia/Seoul")
 def cb(monkeypatch):
     import llm.cli_backend as cb
     monkeypatch.setattr(cb, "_blocked_until", {})
+    for name, fresh in (("_probe_at", {}), ("_probe_interval", {}), ("_block_events", [])):
+        monkeypatch.setattr(cb, name, fresh)
     monkeypatch.delenv("MLEVOLVE_CLI_FALLBACK", raising=False)
     monkeypatch.setattr(cb.time, "sleep", lambda s: None)
     return cb
@@ -164,6 +180,8 @@ def test_claude_429_json_is_parsed_into_rate_limit_error(cb, monkeypatch):
         assert cmd[0] == "claude"
         return subprocess.CompletedProcess(cmd, 1, stdout=CLAUDE_429, stderr="")
 
+    now = datetime(2026, 12, 8, 13, 0, tzinfo=KST).timestamp()  # fixed: after 15:40 the message means tomorrow
+    monkeypatch.setattr(cb.time, "time", lambda: now)
     monkeypatch.setattr(cb.subprocess, "run", fake_run)
     with pytest.raises(cb.CLIRateLimitError) as ei:
         cb._run_claude(model="claude-sonnet-5-5", effort="medium", system_message=None, user_message="hi")
@@ -173,7 +191,7 @@ def test_claude_429_json_is_parsed_into_rate_limit_error(cb, monkeypatch):
     assert "usage_limit_reached" in str(err) and "resets 3:40pm" in str(err)
     reset = datetime.fromtimestamp(err.reset_at, KST)
     assert (reset.hour, reset.minute) == (15, 41)  # 15:40 KST + 60s margin
-    assert 0 < err.reset_at - time.time() <= 24 * 3600
+    assert 0 < err.reset_at - now <= 24 * 3600
 
 
 def test_claude_is_error_payload_with_rc0_is_classified(cb, monkeypatch):
@@ -351,6 +369,59 @@ def test_all_blocked_still_blocked_after_wait_raises(cb, monkeypatch):
     assert len(sleeps) == 1  # waited exactly once, no busy loop
 
 
+def test_blocked_backend_is_probed_and_unblocked_when_it_answers(cb, monkeypatch):
+    clock = [1_000_000.0]
+    monkeypatch.setattr(cb.time, "time", lambda: clock[0])
+    calls, answers = [], [False, True]
+
+    def run_claude(**kw):
+        calls.append((kw["model"], kw["user_message"]))
+        if not answers.pop(0):
+            raise cb.CLIRateLimitError("still limited", backend="claude", kind="rate_limit",
+                                       blocked_until=clock[0] + 4 * 3600)
+        return ("PONG", 0.1, 1, 1, {})
+
+    monkeypatch.setattr(cb, "_run_claude", run_claude)
+    cb._block_backend("claude", clock[0] + 4 * 3600, "5-hour limit")
+    cb._block_backend("agy", clock[0] + 4 * 3600, "weekly limit")        # no probe model: waits for its reset
+    assert cb.recent_blocks() == 1 and cb.probe_blocked() == [] and calls == []   # not due yet
+    clock[0] += cb.PROBE_INTERVAL
+    assert cb.probe_blocked() == [] and len(calls) == 1 and "claude" in cb._blocked_until
+    clock[0] += cb.PROBE_INTERVAL                                         # the next check is 1.5 intervals away
+    assert cb.probe_blocked() == [] and len(calls) == 1
+    clock[0] += cb.PROBE_INTERVAL
+    assert cb.probe_blocked() == ["claude"] and calls[-1][0] == cb.PROBE_MODELS["claude"]
+    assert "claude" not in cb._blocked_until and "agy" in cb._blocked_until and cb.probe_blocked() == []
+
+
+def test_auth_block_is_not_probed(cb, monkeypatch):
+    monkeypatch.setattr(cb, "_run_claude", lambda **kw: pytest.fail("an auth block must wait"))
+    cb._block_backend("claude", time.time() + 3600, "401", kind="auth")
+    assert cb._probe_at == {} and cb.probe_blocked() == [] and cb.recent_blocks() == 0
+
+
+def test_review_and_leakage_audit_do_not_pass_nodes_while_the_provider_is_down(cb, monkeypatch):
+    from types import SimpleNamespace
+    from agents import code_review_agent, data_leakage_agent
+
+    def down(**kw):
+        raise cb.CLIRateLimitError("All CLI backends blocked", backend="all", kind="rate_limit",
+                                   blocked_until=time.time() + 60)
+
+    node = SimpleNamespace(id="n", code="x = 1\n", parent=None, plan="p", term_out="", analysis="", raw_mae=3.0,
+                           metric=SimpleNamespace(value=3.0))
+    agent = SimpleNamespace(task_desc="t", cfg=SimpleNamespace(pretrain_model_dir=""), data_preview="",
+                            metric_maximize=False)
+    monkeypatch.setattr(code_review_agent, "query", down)
+    with pytest.raises(cb.CLIRateLimitError):
+        code_review_agent.run(agent, node)
+    monkeypatch.setattr(data_leakage_agent, "query", down)
+    with pytest.raises(cb.CLIRateLimitError):
+        data_leakage_agent.run(agent, node)
+    monkeypatch.setattr(code_review_agent, "query", lambda **kw: (_ for _ in ()).throw(ValueError("bad json")))
+    assert code_review_agent.run(agent, node) is None  # a broken answer is not a provider outage
+
+
 def test_is_provider_error_follows_exception_chain(cb):
     base = cb.CLIRateLimitError("limit", backend="claude", kind="rate_limit", blocked_until=1.0)
     try:
@@ -376,13 +447,15 @@ def test_idea_workers_feed_lead(monkeypatch):
     import llm.cli_backend as cb
 
     cfg = _schema_cfg()
-    assert cb._role_workers(cfg, "planner") == ("gpt-6.2-astra", "medium", 3)
+    from config import WorkersConfig
+    cfg.agent.models.planner.workers = WorkersConfig(model="gpt-6.2-sol", effort="high", n=3)  # not in config.yaml now
+    assert cb._role_workers(cfg, "planner") == ("gpt-6.2-sol", "high", 3)
     assert cb._role_workers(cfg, "coder") is None
 
     worker_calls, lead_calls = [], []
 
     def fake_codex(**kw):
-        assert kw["model"] == "gpt-6.2-astra" and kw["effort"] == "medium" and kw["json_schema"] is None
+        assert kw["model"] == "gpt-6.2-sol" and kw["effort"] == "high" and kw["json_schema"] is None
         worker_calls.append(kw["user_message"])
         i = len(worker_calls)
         if i == 2:
@@ -402,7 +475,7 @@ def test_idea_workers_feed_lead(monkeypatch):
     assert len(worker_calls) == 3 and all("idea worker" in m for m in worker_calls)
     (lead,) = lead_calls
     assert lead["model"] == "gemini-4-neon" and lead["json_schema"] == {"type": "object"}
-    assert "## Worker proposals (gpt-6.2-astra)" in lead["user_message"]
+    assert "## Worker proposals (gpt-6.2-sol)" in lead["user_message"]
     assert sum(f"IDEA-{i}" in lead["user_message"] for i in (1, 3)) == 2
 
 
@@ -416,5 +489,5 @@ def test_idea_workers_all_fail_lead_answers_alone(monkeypatch):
     monkeypatch.setattr(cb, "_run_codex", fake_codex)
     monkeypatch.setattr(cb, "_run_agy", lambda **kw: (lead.update(kw) or "PLAN", {}))
     monkeypatch.setattr(cb, "_blocked_until", {})
-    assert generate("TASK", _schema_cfg(), role="draft", retry_delay=0) == "PLAN"
+    assert generate("TASK", _schema_cfg(), role="planner", retry_delay=0) == "PLAN"
     assert "Worker proposals" not in lead["user_message"]

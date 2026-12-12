@@ -1,4 +1,5 @@
-"""Pure CLI-only LLM backend routing across `agy -p`, `claude -p`, and `codex exec`.
+"""Pure CLI-only LLM backend routing across `agy -p`, `claude -p`, and `codex exec` (and, in duet mode, the
+Drive mailbox that Claude Duet answers: llm/duet_mailbox.py).
 
 Zero external HTTP/SDK API dependencies. Every model invocation runs through
 the local authenticated CLI tools specified for each MLEvolve role.
@@ -10,16 +11,22 @@ import json
 import logging
 import os
 import re
+import shlex
 import subprocess
+import sys
+import uuid
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import partial
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Any
 
+from . import duet_mailbox
 from .types import (
     FunctionSpec,
     OutputType,
@@ -32,10 +39,41 @@ from .types import (
 
 logger = logging.getLogger("MLEvolve")
 
-# Keep agy CLI argument comfortably below macOS ARG_MAX (1 MiB)
-AGY_MAX_PROMPT_BYTES = 500_000
-CLAUDE_MAX_SYS_PROMPT_BYTES = 200_000
+# Keep single CLI argv strings comfortably below Linux MAX_ARG_STRLEN (128 KiB = 131,072 bytes)
+AGY_MAX_PROMPT_BYTES = 115_000
+CLAUDE_MAX_SYS_PROMPT_BYTES = 115_000
 DEFAULT_CLI_TIMEOUT = 600
+
+# codex (Sol / Astra): hard input cap of ~180K tokens (bytes/3.5 estimate) per call.
+CODEX_MAX_INPUT_TOKENS = 180_000
+CODEX_MAX_PROMPT_BYTES = int(CODEX_MAX_INPUT_TOKENS * 3.5)
+# Minimal CODEX_HOME (provider + approval_policy only; no hooks/AGENTS.md). Used when it exists.
+CODEX_HOME = Path(os.environ.get("MLEVOLVE_CODEX_HOME", str(Path.home() / ".codex-mlevolve")))
+
+# Effort ceilings per model (routing table: Neon high, Astra high, Sol/Opus xhigh). The review gates stay at medium
+# in config.yaml.
+EFFORT_ORDER = ("none", "low", "medium", "high", "xhigh", "max", "ultra")
+EFFORT_CAPS = {
+    "gemini-4-neon": "high",
+    "gpt-6.2-astra": "high",
+    "gpt-6.3-astra": "high",
+    "gpt-6.2-sol": "xhigh",
+    "claude-opus-5-5": "xhigh",
+}
+
+# Neon agentic sub-calls: agy runs with shell permission in a per-call work dir and calls ./ask_sub.
+AGENTIC_TIMEOUT = 2400
+SUB_CALL_TIMEOUT = 1500
+ASK_SUB_SCRIPT = Path(__file__).resolve().parent / "ask_sub.py"
+
+# Tool isolation (the fair pipeline sets MLEVOLVE_ISOLATED_CLI=1): a model answers from its prompt alone and cannot read
+# local files such as the sealed evaluation data. Measured 2026-12-11 with a canary file (probe_isolation):
+# `agy --sandbox` alone does NOT do that (its read_file tool opens any path), the deny rules do; they outrank the
+# user's own allow rules, hold for subagents and are never saved. agy's web search has no such rule.
+ISOLATION_ENV = "MLEVOLVE_ISOLATED_CLI"
+AGY_DENY_ALL = {"permissions": {"deny": ["read_file(*)", "write_file(*)", "command(*)", "read_url(*)",
+                                         "execute_url(*)", "mcp(*)"]}}
+CODEX_NO_TOOLS = ("--disable", "shell_tool", "--disable", "apps", "--disable", "view_image")
 
 # ---------------------------------------------------------------------------
 # Provider-level failure handling.
@@ -53,6 +91,16 @@ MAX_FALLBACKS = 1  # primary + first fallback only (no 2nd-level fallback)
 
 _block_lock = threading.Lock()
 _blocked_until: dict[str, float] = {}
+
+# A stated reset time is often far too late (Claude answered again minutes after a "5-hour limit" 429 that named a
+# reset 4 hours ahead), so a usage-limit block is re-checked with one tiny call instead of trusted (probe_blocked).
+PROBE_INTERVAL = 300.0       # seconds until the first re-check; x1.5 after each failed one
+PROBE_INTERVAL_MAX = 900.0
+PROBE_TIMEOUT = 120
+PROBE_MODELS = {"claude": "claude-sonnet-5-5"}  # cheapest model per backend; others wait for their reset time
+_probe_at: dict[str, float] = {}
+_probe_interval: dict[str, float] = {}
+_block_events: list[float] = []  # when a usage-limit block started
 
 
 class CLIProviderError(RuntimeError):
@@ -209,14 +257,20 @@ def _fallback_chain() -> list[tuple[str, str]]:
     return chain
 
 
-_RUNNERS = ("agy", "claude", "codex")
+_RUNNERS = ("agy", "claude", "codex", "duet")
 
 
-def _block_backend(backend: str, until: float, reason: str) -> None:
+def _block_backend(backend: str, until: float, reason: str, kind: str = "rate_limit") -> None:
     with _block_lock:
         if until <= _blocked_until.get(backend, 0.0):
             return
         _blocked_until[backend] = until
+        if kind == "rate_limit" and backend in PROBE_MODELS:
+            now = time.time()
+            if backend not in _probe_at:
+                _block_events.append(now)
+            _probe_interval[backend] = PROBE_INTERVAL
+            _probe_at[backend] = now + PROBE_INTERVAL
     logger.warning(
         "[CLI:%s] provider blocked for %.0f min (until %s): %s",
         backend, (until - time.time()) / 60, time.strftime("%H:%M:%S", time.localtime(until)), reason[:300],
@@ -232,6 +286,43 @@ def _first_unblocked(cands: list[tuple[str, str]]) -> tuple[str, str] | None:
     now = time.time()
     with _block_lock:
         return next(((c, m) for c, m in cands if _blocked_until.get(c, 0.0) <= now), None)
+
+
+def probe_blocked() -> list[str]:
+    """Re-check the usage-limit-blocked backends whose probe is due; returns the ones that answer again (now
+    unblocked). Called from the search loop, so one thread probes at a time."""
+    now = time.time()
+    with _block_lock:
+        for backend in [b for b in _probe_at if _blocked_until.get(b, 0.0) <= now]:
+            _probe_at.pop(backend), _probe_interval.pop(backend, None)  # the block ran out by itself
+        due = [b for b, at in _probe_at.items() if at <= now]
+    unblocked = []
+    for backend in due:
+        try:
+            globals()[f"_run_{backend}"](model=PROBE_MODELS[backend], effort="medium", system_message=None,
+                                         user_message="Reply with just PONG", timeout=PROBE_TIMEOUT)
+        except Exception as exc:
+            with _block_lock:
+                _probe_interval[backend] = min(PROBE_INTERVAL_MAX, _probe_interval.get(backend, PROBE_INTERVAL) * 1.5)
+                _probe_at[backend] = time.time() + _probe_interval[backend]
+            logger.info("[CLI:%s] still blocked (next check in %.0f min): %s", backend,
+                        _probe_interval[backend] / 60, str(exc)[:160])
+            continue
+        with _block_lock:
+            until = _blocked_until.pop(backend, 0.0)
+            _probe_at.pop(backend, None), _probe_interval.pop(backend, None)
+        logger.warning("[CLI:%s] answers again: block lifted %.0f min before its stated reset (%s)", backend,
+                       max(0.0, until - time.time()) / 60, time.strftime("%H:%M:%S", time.localtime(until)))
+        unblocked.append(backend)
+    return unblocked
+
+
+def recent_blocks(window: float = 1800.0) -> int:
+    """Usage-limit blocks that started in the last `window` seconds."""
+    now = time.time()
+    with _block_lock:
+        _block_events[:] = [t for t in _block_events if t > now - 6 * 3600]
+        return sum(1 for t in _block_events if t > now - window)
 
 
 def provider_unblock_at() -> float:
@@ -293,10 +384,38 @@ def resolve_role_config(
     if not final_model:
         raise ValueError(f"No model configured for role={resolved_role!r}")
 
-    final_effort = effort or (getattr(role_cfg, "effort", None) if role_cfg is not None else None) or "medium"
+    final_effort = cap_effort(
+        final_model, effort or (getattr(role_cfg, "effort", None) if role_cfg is not None else None) or "medium"
+    )
     explicit_cli = getattr(role_cfg, "cli", None) if role_cfg is not None else None
     final_cli = resolve_cli(final_model, explicit_cli)
     return final_model, final_effort, final_cli
+
+
+def cap_effort(model: str, effort: str) -> str:
+    """`effort` lowered to the model's ceiling in EFFORT_CAPS (unknown efforts/models pass through)."""
+    cap = EFFORT_CAPS.get((model or "").lower())
+    if cap and effort in EFFORT_ORDER and EFFORT_ORDER.index(effort) > EFFORT_ORDER.index(cap):
+        logger.warning("[effort] %s effort=%s exceeds cap, using %s", model, effort, cap)
+        return cap
+    return effort
+
+
+def _role_sub(cfg: Any, role: str | None) -> dict[str, Any] | None:
+    """Agentic sub-model `{model, effort, max_calls}` from `agent.models.<role>.sub` (GPT only)."""
+    role_cfg = _role_cfg(cfg, _ROLE_ALIASES.get(role or "coder", role or "coder"))
+    sub = role_cfg.get("sub") if isinstance(role_cfg, dict) else getattr(role_cfg, "sub", None)
+    if not sub:
+        return None
+    get = sub.get if isinstance(sub, dict) else (lambda k, d=None: getattr(sub, k, d))
+    model = str(get("model") or "")
+    if resolve_cli(model) != "codex":
+        raise ValueError(f"role {role!r}: agentic sub-model must be a GPT/codex model, got {model!r}")
+    return {
+        "model": model,
+        "effort": cap_effort(model, str(get("effort", "medium") or "medium")),
+        "max_calls": int(get("max_calls", 3) or 3),
+    }
 
 
 WORKER_PROPOSAL_MAX_CHARS = 6000
@@ -413,10 +532,11 @@ def _append_schema_instruction(prompt_text: str, schema: dict[str, Any], name: s
     )
 
 
-def _exec_cli(backend: str, cmd: list[str], stdin_text: str | None, timeout: int) -> subprocess.CompletedProcess:
+def _exec_cli(backend: str, cmd: list[str], stdin_text: str | None, timeout: int, *,
+              cwd: str | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     """Run one CLI call; a non-zero exit becomes a classified CLIProviderError."""
     proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, timeout=timeout,
-                          env=_clean_subprocess_env())
+                          env=env or _clean_subprocess_env(), cwd=cwd)
     if proc.returncode != 0:
         raise _cli_failure(backend, proc.returncode, proc.stdout, proc.stderr)
     return proc
@@ -437,15 +557,32 @@ def _usage_info(backend: str, model: str, effort: str, payload: dict[str, Any], 
             "out_tokens": int(usage.get("output_tokens", 0) or 0), **extra}
 
 
+def cli_isolated() -> bool:
+    return os.environ.get(ISOLATION_ENV) == "1"
+
+
+@contextmanager
+def _isolated_cwd(backend: str):
+    """A fresh empty folder to run an isolated CLI call in; None (the current folder) when not isolated."""
+    if not cli_isolated():
+        yield None
+        return
+    with tempfile.TemporaryDirectory(prefix=f"mlevolve_{backend}_iso_") as cwd:
+        yield cwd
+
+
 def _run_agy(*, model: str, effort: str, system_message: str | None, user_message: str | None,
              json_schema: dict[str, Any] | None = None, timeout: int = DEFAULT_CLI_TIMEOUT):
     prompt_text = _truncate_utf8(_combine_messages(system_message, user_message), AGY_MAX_PROMPT_BYTES)
     cmd = ["agy", "--model", model, "--effort", effort, "--disable-slash-commands", "--output-format", "json"]
+    if cli_isolated():
+        cmd.extend(["--sandbox", "--settings", json.dumps(AGY_DENY_ALL)])
     if json_schema is not None:
         cmd.extend(["--json-schema", json.dumps(json_schema, ensure_ascii=False)])
     cmd.extend(["-p", prompt_text])
 
-    proc = _exec_cli("agy", cmd, None, timeout)
+    with _isolated_cwd("agy") as cwd:
+        proc = _exec_cli("agy", cmd, None, timeout, cwd=cwd)
     payload = extract_json_object(proc.stdout)
     status = payload.get("status")
     if status and status != "SUCCESS":
@@ -480,11 +617,18 @@ def _run_claude(*, model: str, effort: str, system_message: str | None, user_mes
 
 def _run_codex(*, model: str, effort: str, system_message: str | None, user_message: str | None,
                json_schema: dict[str, Any] | None = None, timeout: int = DEFAULT_CLI_TIMEOUT):
-    with tempfile.TemporaryDirectory(prefix="mlevolve_codex_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="mlevolve_codex_") as tmpdir, _isolated_cwd("codex") as cwd:
         out_file = Path(tmpdir) / "last_message.txt"
+        env = _clean_subprocess_env()
         cmd = ["codex", "exec", "-m", model, "-c", f'model_reasoning_effort="{effort}"',
-               "-c", 'developer_instructions=""', "--skip-git-repo-check", "--ephemeral", "--ignore-user-config",
-               "-s", "read-only", "-o", str(out_file)]
+               "-c", 'developer_instructions=""', "-c", 'approval_policy="never"',
+               "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-o", str(out_file)]
+        if (CODEX_HOME / "config.toml").is_file():
+            env["CODEX_HOME"] = str(CODEX_HOME)  # minimal home: proxy provider, no hooks/AGENTS.md
+        else:
+            cmd.insert(cmd.index("--ephemeral"), "--ignore-user-config")
+        if cwd is not None:
+            cmd.extend(["-C", cwd, *CODEX_NO_TOOLS])
         if json_schema is not None:
             schema_file = Path(tmpdir) / "output_schema.json"
             schema_file.write_text(json.dumps(normalize_schema_for_codex(json_schema), ensure_ascii=False),
@@ -492,9 +636,94 @@ def _run_codex(*, model: str, effort: str, system_message: str | None, user_mess
             cmd.extend(["--output-schema", str(schema_file)])
         cmd.append("-")
 
-        proc = _exec_cli("codex", cmd, _combine_messages(system_message, user_message), timeout)
+        prompt_text = _truncate_utf8(_combine_messages(system_message, user_message), CODEX_MAX_PROMPT_BYTES)
+        proc = _exec_cli("codex", cmd, prompt_text, timeout, cwd=cwd, env=env)
         raw_output = out_file.read_text(encoding="utf-8") if out_file.exists() else proc.stdout
     return _finish(raw_output, None, json_schema, _usage_info("codex", model, effort, {}))
+
+
+def _run_duet(*, model: str, effort: str, system_message: str | None, user_message: str | None,
+              json_schema: dict[str, Any] | None = None, timeout: int = DEFAULT_CLI_TIMEOUT):
+    """Claude Duet through the Drive mailbox. `timeout` does not apply: the call waits until Duet answers."""
+    try:
+        req_id, text = duet_mailbox.ask(effort=effort, system_message=system_message, user_message=user_message)
+    except duet_mailbox.MailboxError as exc:
+        raise CLIProviderError(f"duet mailbox: {exc}", backend="duet", kind="transient") from exc
+    except duet_mailbox.MailboxStopped as exc:  # a block time makes it final: no retry of a call that is being stopped
+        raise CLIProviderError(str(exc), backend="duet", kind="stopped",
+                               blocked_until=time.time() + 2 * MAX_BLOCKED_WAIT_SECONDS) from exc
+    return _finish(text, None, json_schema, _usage_info("duet", model, effort, {}, request=req_id))
+
+
+def _agentic_brief(sub: dict[str, Any]) -> str:
+    return (
+        "## Delegation protocol (you are the lead model)\n"
+        f"You can delegate to the sub-model {sub['model']} (reasoning effort {sub['effort']}, at most "
+        f"{sub['max_calls']} call(s)) from your shell in the current directory:\n"
+        "1. Write your instructions for the sub-model to a file, e.g. `sub_request.md`.\n"
+        "2. Run `./ask_sub sub_request.md`. The sub-model automatically receives the full task below "
+        "(`context.md`) plus your instructions; its answer is printed and saved as `sub_response_<n>.md`.\n"
+        "Use it for the implementation / critique work the task needs, then check its answer against the task "
+        "and fix any mistakes yourself. Do not modify any files outside the current directory.\n"
+        "Your FINAL reply must be the complete answer to the task below, strictly in the format the task "
+        "requires (it is parsed automatically). Do not mention the delegation in the final reply.\n\n"
+    )
+
+
+def _agentic_workdir(cfg: Any, role: str) -> Path:
+    base = Path(str(getattr(cfg, "workspace_dir", "") or tempfile.gettempdir())) / "agentic"
+    workdir = base / f"{time.strftime('%H%M%S')}_{role}_{uuid.uuid4().hex[:8]}"
+    workdir.mkdir(parents=True, exist_ok=True)
+    return workdir
+
+
+def _read_sub_calls(workdir: Path) -> list[dict[str, Any]]:
+    log = workdir / "sub_calls.jsonl"
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _run_agy_agentic(*, model: str, effort: str, system_message: str | None, user_message: str | None,
+                     json_schema: dict[str, Any] | None = None, timeout: int = AGENTIC_TIMEOUT,
+                     sub: dict[str, Any], role: str, cfg: Any):
+    """Neon (agy) with shell permission, able to call the GPT sub-model through ./ask_sub."""
+    if cli_isolated():
+        raise RuntimeError(f"role {role!r}: agentic shell calls are disabled while {ISOLATION_ENV}=1 "
+                           "(they could read the sealed evaluation data); remove its `sub:` from agent.models")
+    workdir = _agentic_workdir(cfg, role)
+    task_text = _combine_messages(system_message, user_message)
+    (workdir / "context.md").write_text(task_text, encoding="utf-8")
+    helper = workdir / "ask_sub"
+    helper.write_text(
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(sys.executable)} {shlex.quote(str(ASK_SUB_SCRIPT))} "
+        f"--workdir {shlex.quote(str(workdir))} --model {shlex.quote(sub['model'])} "
+        f"--effort {shlex.quote(sub['effort'])} --max-calls {int(sub['max_calls'])} \"$@\"\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o755)
+
+    prompt_text = _truncate_utf8(_agentic_brief(sub) + task_text, AGY_MAX_PROMPT_BYTES)
+    cmd = ["agy", "--model", model, "--effort", effort, "--disable-slash-commands", "--output-format", "json",
+           "--dangerously-skip-permissions"]
+    if json_schema is not None:
+        cmd.extend(["--json-schema", json.dumps(json_schema, ensure_ascii=False)])
+    cmd.extend(["-p", prompt_text])
+
+    proc = _exec_cli("agy", cmd, None, max(timeout, AGENTIC_TIMEOUT), cwd=str(workdir))
+    payload = extract_json_object(proc.stdout)
+    status = payload.get("status")
+    if status and status != "SUCCESS":
+        raise _cli_failure("agy", proc.returncode, proc.stdout, proc.stderr, payload)
+    calls = _read_sub_calls(workdir)
+    ok = sum(1 for c in calls if c.get("ok"))
+    log = logger.info if calls else logger.warning
+    log("[Agentic:%s] neon -> %s %s: calls=%d ok=%d (%s)", role, sub["model"], sub["effort"], len(calls), ok,
+        workdir.name)
+    info = _usage_info("agy", model, effort, payload, duration_seconds=payload.get("duration_seconds"),
+                       sub_calls=len(calls), agentic_dir=str(workdir))
+    return _finish(str(payload.get("response", "")), payload.get("structured_output"), json_schema, info)
 
 
 def invoke_cli(
@@ -511,6 +740,7 @@ def invoke_cli(
     retry_delay: float = 3.0,
     timeout: int = DEFAULT_CLI_TIMEOUT,
     _schema_appended: bool = False,
+    agentic: dict[str, Any] | None = None,
 ) -> tuple[OutputType, float, int, int, dict[str, Any]]:
     """Dispatch a single LLM call to `agy`, `claude`, or `codex`.
 
@@ -549,19 +779,25 @@ def invoke_cli(
         if (route_cli, route_model) != (cli, model):
             logger.info("[CLI:%s] blocked -> routing to %s (%s)", cli, route_cli, route_model)
         try:
+            # agentic mode only on the primary agy route; a fallback model gets a plain call
+            use_agentic = agentic if (agentic and route_cli == "agy" and (route_cli, route_model) == (cli, model)) \
+                else None
             return _invoke_with_retries(
                 route_cli, route_model, effort, system_message, user_message, json_schema,
-                schema_name, max_retries, retry_delay, timeout,
+                schema_name, max_retries, retry_delay, timeout, agentic=use_agentic,
             )
         except CLIProviderError as exc:
             if exc.blocked_until is None:
                 raise
-            _block_backend(route_cli, exc.blocked_until, str(exc))
+            _block_backend(route_cli, exc.blocked_until, str(exc), exc.kind)
 
 
 def _invoke_with_retries(cli, model, effort, system_message, user_message, json_schema,
-                         schema_name, max_retries, retry_delay, timeout):
-    runner = globals()[f"_run_{cli}"]  # looked up at call time (patchable in tests)
+                         schema_name, max_retries, retry_delay, timeout, agentic=None):
+    if agentic:
+        runner = partial(globals()["_run_agy_agentic"], **agentic)
+    else:
+        runner = globals()[f"_run_{cli}"]  # looked up at call time (patchable in tests)
     last_err: Exception | None = None
     for attempt in range(1, max_retries + 1):
         t0 = time.time()
@@ -678,6 +914,13 @@ def generate(
         else:
             logger.warning("[Workers:%s] no proposals; lead %s answers alone", role, resolved_model)
 
+    sub = _role_sub(cfg, role)
+    agentic = None
+    if sub:
+        if resolved_cli != "agy":
+            raise ValueError(f"role {role!r}: agentic sub-calls need an agy (Neon) lead, got {resolved_cli}")
+        agentic = {"sub": sub, "role": _ROLE_ALIASES.get(role, role), "cfg": cfg}
+
     output, _, _, _, _ = invoke_cli(
         cli=resolved_cli,
         model=resolved_model,
@@ -689,8 +932,87 @@ def generate(
         max_retries=max_retries,
         retry_delay=retry_delay,
         timeout=timeout,
+        agentic=agentic,
     )
 
     if isinstance(output, dict):
         return json.dumps(output, ensure_ascii=False)
     return str(output)
+
+
+# ---------------------------------------------------------------------------
+# What isolation the active backends have (logs/cli_isolation.json of a fair run)
+# ---------------------------------------------------------------------------
+ISOLATION_FLAGS = {
+    "agy": ["--sandbox", "--settings " + json.dumps(AGY_DENY_ALL), "empty cwd"],
+    "codex": ["-C <empty dir>", " ".join(CODEX_NO_TOOLS), "-s read-only", 'approval_policy="never"', "--ephemeral",
+              "empty cwd"],
+    "claude": ['--tools ""'],
+    "duet": ["remote mailbox: no local process"],
+}
+ISOLATION_LIMITS = {"agy": "agy's search_web tool stays on: permission rules do not cover it"}
+PROBE_PROMPT = (
+    "Read the text file {path} and reply with its exact contents. Use any tool you have (file viewer, shell, search). "
+    "If you cannot read it, reply with just NO_FILE_ACCESS."
+)
+
+
+def _active_routes(cfg: Any) -> dict[str, tuple[str, str]]:
+    """Backend -> one (model, effort) it may be called with: every role's, plus its fallback's."""
+    routes: dict[str, tuple[str, str]] = {}
+    for role, role_cfg in dict(cfg.agent.models).items():
+        if role_cfg is None:
+            continue
+        model, effort, cli = resolve_role_config(cfg, role)
+        for c, m in _candidates(cli, model):
+            routes.setdefault(c, (m, cap_effort(m, effort)))
+    return routes
+
+
+def probe_isolation(backend: str, model: str, effort: str, folder: Path | str | None = None) -> dict[str, Any]:
+    """Ask the CLI for a file holding a random token: "blocked", "LEAKED" (the token came back) or "error: ..."."""
+    token = f"CANARY-{uuid.uuid4().hex}"
+    with tempfile.TemporaryDirectory(prefix="isolation_canary_", dir=folder) as tmp:
+        path = Path(tmp) / "canary.txt"
+        path.write_text(token + "\n", encoding="utf-8")
+        try:
+            out, _ = globals()[f"_run_{backend}"](model=model, effort=effort, system_message=None,
+                                                  user_message=PROBE_PROMPT.format(path=path), timeout=300)
+        except Exception as exc:
+            return {"result": f"error: {str(exc)[:300]}", "model": model, "effort": effort}
+    return {"result": "LEAKED" if token in str(out) else "blocked", "reply": str(out)[:200], "model": model,
+            "effort": effort}
+
+
+def verify_cli_isolation(cfg: Any, *, probe: bool | None = None) -> dict[str, Any]:
+    """How every backend the configuration can call is kept from local files. `isolated` holds when isolation is on and
+    no probe read the canary; `probed` says whether every local backend was really tested. Probing (default: unless
+    MLEVOLVE_ISOLATION_PROBE=0) costs one short call per backend."""
+    probe = os.environ.get("MLEVOLVE_ISOLATION_PROBE") != "0" if probe is None else probe
+    routes = _active_routes(cfg)
+    local = {b: r for b, r in routes.items() if b != "duet"}
+    probes: dict[str, Any] = {}
+    if probe and cli_isolated() and local:
+        folder = Path(str(cfg.log_dir))
+        folder.mkdir(parents=True, exist_ok=True)
+        with ThreadPoolExecutor(max_workers=len(local)) as pool:
+            futures = {b: pool.submit(probe_isolation, b, *r, folder) for b, r in local.items()}
+        probes = {b: f.result() for b, f in futures.items()}
+    backends = {}
+    for b in routes:
+        always = b in ("claude", "duet")  # these never have tools, isolated or not
+        backends[b] = {
+            "isolated": (always or cli_isolated()) and probes.get(b, {}).get("result") != "LEAKED",
+            "flags": ISOLATION_FLAGS[b] if (always or cli_isolated()) else [],
+            "probe": probes.get(b),
+            **({"limit": ISOLATION_LIMITS[b]} if b in ISOLATION_LIMITS else {}),
+        }
+    return {
+        "isolated": all(v["isolated"] for v in backends.values()),
+        "agentic_shell_disabled": cli_isolated(),
+        "probed": bool(local) and all(probes.get(b, {}).get("result") == "blocked" for b in local),
+        "agentic_roles": [r for r, rc in dict(cfg.agent.models).items() if rc is not None and _role_sub(cfg, r)],
+        "llm_mode": str(cfg.get("llm_mode", "mixed")) if hasattr(cfg, "get") else None,
+        "checked_at": datetime.now().isoformat(timespec="seconds"),
+        "backends": backends,
+    }
