@@ -1,0 +1,199 @@
+{
+ "off": [
+  "amp_ratio",
+  "base_epu",
+  "base_gpr",
+  "base_n10d",
+  "base_vix",
+  "calm_dyn_k",
+  "calm_history",
+  "calm_ramp",
+  "calm_regime",
+  "calm_second",
+  "complex_level",
+  "complex_return",
+  "cov_fade",
+  "dom_calmspread",
+  "dom_chg4",
+  "dom_chg_roll",
+  "dom_crack",
+  "dom_fade",
+  "dom_shock_trim",
+  "domain_match",
+  "future_tail",
+  "gate_stress",
+  "gulf_surge",
+  "jump_amp",
+  "mi_per_target",
+  "oil_rel_log",
+  "onset_amp_cap",
+  "onset_gulf",
+  "onset_post_peak",
+  "onset_vix",
+  "path_cooldown",
+  "path_regional",
+  "path_usd",
+  "pool",
+  "price_gap_power",
+  "proj_onset",
+  "proj_stress",
+  "projection",
+  "rev_dd16",
+  "shock_cooldown",
+  "shock_forces_active",
+  "shock_query16",
+  "stack",
+  "stack_cooldown",
+  "stack_fake",
+  "step_feat",
+  "stress_amp",
+  "stress_vol",
+  "tail_ramp",
+  "tail_turbulent",
+  "vol_excess",
+  "vol_match",
+  "vol_match_dollar",
+  "vol_match_range"
+ ],
+ "trail": [
+  {
+   "round": 1,
+   "removed": [
+    "amp_ratio",
+    "base_n10d",
+    "dom_shock_trim",
+    "domain_match",
+    "mi_per_target",
+    "onset_amp_cap",
+    "onset_gulf",
+    "path_regional",
+    "path_usd",
+    "proj_onset",
+    "rev_dd16",
+    "stack_fake",
+    "tail_ramp",
+    "vol_excess",
+    "vol_match",
+    "vol_match_dollar",
+    "vol_match_range"
+   ],
+   "n_off": 17,
+   "worst": 0.001993846513096864
+  },
+  {
+   "round": 2,
+   "removed": [
+    "base_epu",
+    "base_gpr",
+    "base_vix",
+    "calm_dyn_k",
+    "calm_history",
+    "calm_ramp",
+    "calm_regime",
+    "calm_second",
+    "complex_return",
+    "cov_fade",
+    "dom_fade",
+    "pool",
+    "price_gap_power",
+    "shock_forces_active",
+    "stack_cooldown",
+    "step_feat",
+    "stress_amp"
+   ],
+   "n_off": 34,
+   "worst": 0.007941717786864366
+  },
+  {
+   "round": 3,
+   "removed": [
+    "dom_calmspread",
+    "dom_chg4",
+    "dom_chg_roll",
+    "dom_crack"
+   ],
+   "n_off": 38,
+   "worst": 0.007442580175323288
+  },
+  {
+   "round": 4,
+   "removed": [
+    "stress_vol"
+   ],
+   "n_off": 39,
+   "worst": -0.0031209693987077625
+  },
+  {
+   "round": 5,
+   "removed": [
+    "complex_level",
+    "oil_rel_log"
+   ],
+   "n_off": 41,
+   "worst": -0.011626194032640202
+  },
+  {
+   "round": 6,
+   "removed": [
+    "gate_stress",
+    "proj_stress",
+    "projection"
+   ],
+   "n_off": 44,
+   "worst": 0.006421446884872006
+  },
+  {
+   "round": 8,
+   "removed": [
+    "onset_post_peak"
+   ],
+   "n_off": 45,
+   "worst": -0.008349468455432163
+  },
+  {
+   "round": 9,
+   "removed": [
+    "gulf_surge"
+   ],
+   "n_off": 46,
+   "worst": -0.0037747739431658323
+  },
+  {
+   "round": 10,
+   "removed": [
+    "jump_amp",
+    "shock_query16",
+    "stack"
+   ],
+   "n_off": 49,
+   "worst": 0.009731984732513022
+  },
+  {
+   "round": 11,
+   "removed": [
+    "onset_vix",
+    "path_cooldown",
+    "shock_cooldown"
+   ],
+   "n_off": 52,
+   "worst": 0.007279332012220641
+  },
+  {
+   "round": 13,
+   "removed": [
+    "future_tail",
+    "tail_turbulent"
+   ],
+   "n_off": 54,
+   "worst": 0.003205702071501282
+  }
+ ],
+ "rel": {
+  "a": -0.028888103559856937,
+  "b": 0.003205702071501282,
+  "vol": -0.00759471497009423,
+  "all": -0.01972442409620645,
+  "calm": -0.02424522723236755
+ },
+ "done": true
+}
