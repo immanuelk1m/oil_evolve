@@ -1,0 +1,120 @@
+{
+ "original": {
+  "val52": {
+   "off": [],
+   "period": "val52",
+   "seconds": 43.01514983177185,
+   "sha": "07459fee8c220e4280117637d66ad2c33c8d34958c97cbc6d1681f480dc7564c",
+   "same_as_original": true,
+   "full_mae": 6.1861947637704695,
+   "full_rmse": 7.906247170508738,
+   "calm_mae": 5.386426364709001,
+   "vol_mae": 11.547605142664027,
+   "vol_rmse": 13.476593922046971,
+   "mae_h1": 4.3475382344172555,
+   "mae_h2": 5.625412377577561,
+   "mae_h3": 6.704978208395151,
+   "mae_h4": 8.066850234691913,
+   "mae_Com_DubaiOil": 6.040037963179292,
+   "mae_Com_OmanOil": 6.012525487854079,
+   "mae_Com_BrentCrudeOil": 6.355431032914382,
+   "mae_Com_CrudeOil": 6.336784571134127
+  },
+  "eval": {
+   "off": [],
+   "period": "eval",
+   "seconds": 85.28266596794128,
+   "sha": "57581edba547ba768e56b97bbbbe68c40f8a456826524599bf85a32129b36a60",
+   "same_as_original": true,
+   "full_mae": 3.5162602216024124,
+   "full_rmse": 6.749344769738817,
+   "calm_mae": 2.869371118471104,
+   "vol_mae": 16.89225748312399,
+   "vol_rmse": 26.279656356111637,
+   "mae_h1": 2.17395469863841,
+   "mae_h2": 3.34397538117,
+   "mae_h3": 4.0319821752062825,
+   "mae_h4": 4.515128631394957,
+   "mae_Com_DubaiOil": 3.907957811915586,
+   "mae_Com_OmanOil": 3.9045426760325856,
+   "mae_Com_BrentCrudeOil": 3.1222497922352375,
+   "mae_Com_CrudeOil": 3.1302906062262403
+  },
+  "feasible": true,
+  "guardrails": [],
+  "complexity": {
+   "code_lines": 516,
+   "ast_statements": 352,
+   "num_functions": 18,
+   "num_branches": 23,
+   "num_env_switches": 0
+  },
+  "compliance": [
+   true,
+   []
+  ]
+ },
+ "simplified": {
+  "val52": {
+   "off": [],
+   "period": "val52",
+   "seconds": 12.910920858383179,
+   "sha": "63d9dce88fc9cb03666383f3b8fb3d36a0d49ea7e45f46a497ce45f2b436b6f4",
+   "same_as_original": false,
+   "full_mae": 6.112438883854793,
+   "full_rmse": 7.8454999596516934,
+   "calm_mae": 5.3260280570351615,
+   "vol_mae": 11.384304056238243,
+   "vol_rmse": 13.383123694454115,
+   "mae_h1": 4.284470651479868,
+   "mae_h2": 5.513757729750413,
+   "mae_h3": 6.619093916086049,
+   "mae_h4": 8.032433238102838,
+   "mae_Com_DubaiOil": 5.982745941941404,
+   "mae_Com_OmanOil": 5.956401600278489,
+   "mae_Com_BrentCrudeOil": 6.270946661142203,
+   "mae_Com_CrudeOil": 6.239661332057072
+  },
+  "eval": {
+   "off": [],
+   "period": "eval",
+   "seconds": 40.90221905708313,
+   "sha": "aba840eb9c4caaeb4036481dab1932f5e6da62e4a4bf949b12095306bbb92747",
+   "same_as_original": false,
+   "full_mae": 3.508225353195516,
+   "full_rmse": 6.643739507573964,
+   "calm_mae": 2.8924022433775987,
+   "vol_mae": 16.241858043301487,
+   "vol_rmse": 25.607570154854432,
+   "mae_h1": 2.168990328425453,
+   "mae_h2": 3.3471250042688285,
+   "mae_h3": 4.0487218341523645,
+   "mae_h4": 4.468064245935421,
+   "mae_Com_DubaiOil": 3.8583169587149464,
+   "mae_Com_OmanOil": 3.8536256075207653,
+   "mae_Com_BrentCrudeOil": 3.135571970803396,
+   "mae_Com_CrudeOil": 3.1853868757429575
+  },
+  "feasible": true,
+  "guardrails": [],
+  "complexity": {
+   "code_lines": 443,
+   "ast_statements": 300,
+   "num_functions": 17,
+   "num_branches": 19,
+   "num_env_switches": 0
+  },
+  "compliance": [
+   true,
+   []
+  ],
+  "val52_passes": [
+   true,
+   []
+  ],
+  "eval_passes": [
+   true,
+   []
+  ]
+ }
+}

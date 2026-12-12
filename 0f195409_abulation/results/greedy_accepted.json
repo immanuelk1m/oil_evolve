@@ -1,0 +1,14 @@
+{
+ "removed": [
+  "consensus",
+  "calm_k",
+  "held_anchor",
+  "delta_clip",
+  "softmax_w",
+  "paths_gulf_col",
+  "dom_shock_proj",
+  "price_gap_calm_form",
+  "crude_weights",
+  "dom_ovx"
+ ]
+}
