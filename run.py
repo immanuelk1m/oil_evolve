@@ -1,4 +1,5 @@
 import ast
+import json
 import os
 import shutil
 import time
@@ -7,26 +8,58 @@ from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from agents.draft_agent import plan_initial_draft
 from agents import draft_agent
 from engine.agent_search import AgentSearch as Agent
-from engine.executor import Interpreter
+from engine.executor import Interpreter, submission_file
 from engine.search_node import Journal
 from omegaconf import OmegaConf
 from rich.status import Status
-from config import load_task_desc, prep_agent_workspace, save_run, load_cfg
-from engine import solution_manager
+from config import load_task_desc, prep_agent_workspace, run_root, save_run, load_cfg
+from engine import baseline_val52, solution_manager
+from engine.splits import MANIFEST
+from harf_runtime import constants as C
 from utils.serialize import load_json
 from utils.visualization import journal_to_string_tree
 from utils.seed import set_global_seed
 from engine.coldstart import build_guidance_description
 from utils.logging_config import setup_logging
-from llm import is_provider_error, provider_unblock_at
+from llm import duet_mailbox, is_provider_error, probe_blocked, provider_unblock_at, recent_blocks
 
 PROVIDER_BACKOFF_BASE = 30.0   # seconds; doubles per consecutive provider failure
 PROVIDER_BACKOFF_MAX = 900.0
+BLOCKED_POLL = 30.0            # seconds between looks at a blocked provider while every step is deferred
+THROTTLE_BLOCKS = 2            # this many usage-limit blocks within THROTTLE_WINDOW halve the parallel steps
+THROTTLE_WINDOW = 1800.0
+SINGLE_PROVIDER_MODES = ("claude", "duet")  # llm_mode name = the only CLI backend its roles may use
+
+
+def _role_routes(cfg) -> dict:
+    from llm import resolve_role_config
+    return {role: resolve_role_config(cfg, role) for role, rc in cfg.agent.models.items() if rc is not None}
+
+
+def apply_llm_mode(cfg) -> None:
+    """Export the mode's provider fallback chain and check a single-provider mode really is one."""
+    if cfg.get("cli_fallback") is not None:
+        os.environ["MLEVOLVE_CLI_FALLBACK"] = str(cfg.cli_fallback)
+    if cfg.llm_mode in SINGLE_PROVIDER_MODES:
+        only = cfg.llm_mode
+        bad = [f"{role}={m} ({cli})" for role, (m, _, cli) in _role_routes(cfg).items() if cli != only]
+        bad += [f"{role} has sub/workers" for role, rc in cfg.agent.models.items()
+                if rc is not None and (rc.get("sub") or rc.get("workers"))]
+        if bad:
+            raise ValueError(f"llm_mode={only} but non-{only.capitalize()} routes: " + ", ".join(bad))
 
 
 def run():
+    """The whole fair pipeline (pipeline.py): the search, then HPO, sealed evaluation and leaderboard."""
+    from pipeline import run_pipeline
+
+    run_pipeline(load_cfg())
+
+
+def run_evolution(cfg) -> None:
+    """Stage 1: the architecture search on cfg.data_dir."""
     workspace_record = os.environ.pop("MLEVOLVE_WORKSPACE_RECORD", None)
-    cfg = load_cfg()
+    apply_llm_mode(cfg)
     if cfg.torch_hub_dir:
         import torch  # only for the hub cache; candidates import torch in their own processes
 
@@ -34,6 +67,8 @@ def run():
     set_global_seed(cfg.agent.seed)
     logger = setup_logging(cfg)
     logger.info(f'Starting run "{cfg.exp_name}"')
+    logger.info("[mode] %s: %s", cfg.llm_mode, " ".join(
+        f"{role}={m}/{e}" for role, (m, e, _) in _role_routes(cfg).items()))
 
     task_desc = load_task_desc(cfg)
 
@@ -48,7 +83,12 @@ def run():
         Path(workspace_record).write_text(f"{cfg.workspace_dir}\n", encoding="utf-8")
 
     resume_dir = Path(str(cfg.resume_from)).resolve() if cfg.get("resume_from") else None
-    if resume_dir:
+    if cfg.resume_run and (prior := prior_steps(run_root(cfg))):
+        resume_dir = run_root(cfg)  # this run, continued in place: cfg.agent.steps is its total
+        check_fair_resume(cfg, resume_dir)
+        cfg.agent.steps = max(0, cfg.agent.steps - prior)
+    elif resume_dir:
+        check_fair_resume(cfg, resume_dir)
         copy_resume_workspace(resume_dir, cfg.workspace_dir, logger)
 
     journal = Journal()
@@ -59,10 +99,13 @@ def run():
     )
     if resume_dir:
         resume_agent(agent, cfg, resume_dir, logger)
+        restore_baseline(agent, cfg, resume_dir, logger)
 
     interpreter = Interpreter(
         cfg.workspace_dir, **OmegaConf.to_container(cfg.exec), cfg=cfg  # type: ignore
     )
+    if agent.ablation_gate is not None:
+        agent.ablation_gate.probe_slot = interpreter.probe_slot
 
     status = Status("[green]Generating code...")
 
@@ -89,8 +132,8 @@ def run():
     interrupted = False
     try:
         pending = set()
+        initial_results = add_resume_seeds(agent, cfg, exec_callback, logger) if resume_dir else []
         completed = len(agent.journal) - 1
-        initial_results = []
         if initial_draft_count > 0:
             agent.update_data_preview()
             completed, initial_results = run_initial_drafts(
@@ -107,7 +150,10 @@ def run():
     except KeyboardInterrupt:
         interrupted = True
         logger.info("KeyboardInterrupt received, terminating subprocesses")
+        duet_mailbox.stop_waiting()
         interpreter.terminate_all_subprocesses()
+        if agent.ablation_gate is not None:
+            agent.ablation_gate.stop_probes()
         raise
     finally:
         draft_workers.shutdown(wait=not interrupted, cancel_futures=interrupted)
@@ -125,6 +171,44 @@ def copy_resume_workspace(resume_dir: Path, workspace_dir: Path, logger) -> None
         if src.is_dir():
             shutil.copytree(src, Path(workspace_dir) / name, dirs_exist_ok=True)
     logger.info("[resume] copied prior workspace artifacts from %s", resume_dir)
+
+
+def prior_steps(run_dir) -> int:
+    """Steps a run's saved journal holds (0 when there is none yet)."""
+    path = Path(run_dir) / "logs" / "journal.json"
+    return len(load_json(path, Journal)) - 1 if path.is_file() else 0
+
+
+def check_fair_resume(cfg, resume_dir: Path) -> None:
+    """Only a fair run on the same split may be continued: any other tree was selected on the evaluation period."""
+    if not cfg.pipeline.fair_val52_only:
+        return
+    splits = resume_dir / "splits"
+    split = "val260" if (splits / "val260" / MANIFEST).is_file() else "val52"
+    manifest = splits / split / MANIFEST
+    if baseline_val52.load(resume_dir / "logs") is None or not manifest.is_file():
+        raise ValueError(f"resume_from={resume_dir}: not a fair {split} run (no logs/{baseline_val52.FILE} or "
+                         f"splits/{split} manifest)")
+    if json.loads(manifest.read_text()) != json.loads((Path(cfg.data_dir) / MANIFEST).read_text()):
+        raise ValueError(f"resume_from={resume_dir}: its validation split differs from this run's")
+
+
+def restore_baseline(agent, cfg, resume_dir: Path, logger) -> None:
+    """The resumed run's seed metrics stay the baseline. A legacy (non-fair) run has none recorded: its baseline is
+    the official one of the evaluation period it searched on."""
+    logs = resume_dir / "logs"
+    saved = baseline_val52.load(logs)
+    if saved is None and not cfg.pipeline.fair_val52_only:
+        saved = ("official baseline", dict(C.EVAL168_LEGACY_BASELINE))
+    if saved is not None:
+        path = baseline_val52.load_submission_path(logs)
+        if path is None and (workspace := getattr(cfg, "workspace_dir", None)) is not None:
+            copied = submission_file(workspace, saved[0])
+            if copied.is_file():
+                path = copied.resolve()
+        agent.baseline_submission_path = path
+        agent.baseline_metrics = baseline_val52.save(cfg.log_dir, *saved, submission_path=path)
+        logger.info("[resume] baseline %s: Full MAE %.6f", saved[0], agent.baseline_metrics["mae_all"])
 
 
 def resume_agent(agent, cfg, resume_dir: Path, logger) -> None:
@@ -160,6 +244,14 @@ def resume_agent(agent, cfg, resume_dir: Path, logger) -> None:
     agent.seen_pred_hashes = {n.pred_hash for n in journal.nodes if n.pred_hash}
     agent.fusion_draft_count = sum(1 for n in journal.nodes if n.stage == "fusion_draft")
     agent.best_node = journal.get_best_node()
+    if getattr(getattr(agent, "ablation_gate", None), "is_nested", False) and agent.best_node is not None:
+        path = resume_dir / "workspace" / "best_solution" / "node_id.txt"
+        if path.is_file():
+            saved_id = path.read_text(encoding="utf-8").strip()
+            best_score = agent.best_node.metric.value
+            agent.best_node = next((n for n in journal.feasible_nodes
+                                    if n.id == saved_id and n.metric.value == best_score),
+                                   agent.best_node)
 
     prior = len(journal) - 1
     cfg.agent.steps = prior + int(cfg.agent.steps)
@@ -170,6 +262,33 @@ def resume_agent(agent, cfg, resume_dir: Path, logger) -> None:
         resume_dir, prior, len(branch_ids), best.metric.value if best else None,
         best.id if best else None, cfg.agent.steps,
     )
+
+
+def add_resume_seeds(agent, cfg, exec_callback, logger) -> list:
+    """Run each new `resume_seeds` solution as its own branch and make it the champion. Returns the new nodes."""
+    added = []
+    known = {n.id for n in agent.journal.nodes}
+    for node_id, path in (cfg.get("resume_seeds") or {}).items():
+        if node_id in known:
+            logger.info("[resume] seed %s is already in the journal", node_id)
+            continue
+        path = Path(__file__).resolve().parent / path
+        path.read_text(encoding="utf-8")  # a missing file must fail here, not fall back to an LLM draft
+        node = draft_agent.run(agent, init_solution_path=str(path), node_id=node_id)
+        node.plan = _seed_plan(path)
+        node.pending_execution = True
+        agent.execute_deferred_node(node, exec_callback)
+        if node.is_buggy or not node.feasible or node.is_duplicate:
+            raise RuntimeError(f"resume seed {node_id} is not a feasible new solution: {node.analysis}")
+        if agent.ablation_gate is not None:
+            agent.ablation_gate.install_champion(agent, node)
+        save_progress(agent, cfg)
+        added.append(node)
+    if not added and agent.ablation_gate is not None and agent.best_node is not None:
+        agent.ablation_gate.install_champion(agent, agent.best_node)
+        if getattr(agent.ablation_gate, "is_nested", False):
+            save_progress(agent, cfg)  # persist rejudged champion/frontier before new work starts
+    return added
 
 
 def search_loop(agent, cfg, executor, step_task, pending, completed, total_steps, max_workers, logger):
@@ -183,9 +302,13 @@ def search_loop(agent, cfg, executor, step_task, pending, completed, total_steps
     journal = agent.journal
     provider_failures = other_failures = consecutive_provider = deferred = 0
     resume_at = 0.0
-    while completed < total_steps and (pending or deferred):
-        if not pending:  # everything deferred: one interruptible sleep until the cooldown ends
-            time.sleep(max(0.0, resume_at - time.time()))
+    owed = []          # steps to start as soon as a slot is free (fewer slots while throttled)
+    throttled = False
+    while completed < total_steps and (pending or deferred or owed):
+        if not pending:  # everything deferred: sleep until the cooldown ends, looking at the provider meanwhile
+            time.sleep(min(BLOCKED_POLL, max(0.0, resume_at - time.time())))
+        if probe_blocked():  # a blocked provider answers again: do not wait for its stated reset time
+            resume_at, consecutive_provider = time.time(), 0
         done, pending = wait(pending, return_when=FIRST_COMPLETED, timeout=1.0)
         next_nodes = []
         for future in done:
@@ -217,11 +340,19 @@ def search_loop(agent, cfg, executor, step_task, pending, completed, total_steps
             next_nodes.extend([None] * deferred)
             deferred = 0
 
-        if done or next_nodes:
+        owed.extend(next_nodes)
+        if throttled != (recent_blocks(THROTTLE_WINDOW) >= THROTTLE_BLOCKS):
+            throttled = not throttled
+            logger.warning("Parallel steps %s: %d usage-limit block(s) in the last %.0f min",
+                           f"halved to {max(1, max_workers // 2)}" if throttled else f"back to {max_workers}",
+                           recent_blocks(THROTTLE_WINDOW), THROTTLE_WINDOW / 60)
+        workers = max(1, max_workers // 2) if throttled else max_workers
+        if done or next_nodes or (owed and len(pending) < workers):
             completed = save_progress(agent, cfg)
-            capacity = max(0, min(max_workers, total_steps - completed) - len(pending))
-            for node in next_nodes[:capacity]:
+            capacity = max(0, min(workers, total_steps - completed) - len(pending))
+            for node in owed[:capacity]:
                 pending.add(executor.submit(step_task, node))
+            owed = owed[capacity:]
             buggy_nodes = sum(1 for n in journal.nodes if n.is_buggy)
             logger.info(
                 "Progress: %d/%d steps completed, %d tasks running | provider_failures=%d "
@@ -237,7 +368,10 @@ def search_loop(agent, cfg, executor, step_task, pending, completed, total_steps
 def save_progress(agent, cfg) -> int:
     """Write the journal; returns (and records on the agent) the number of completed steps."""
     with agent.journal_lock:
-        save_run(cfg, agent.journal)
+        if getattr(getattr(agent, "ablation_gate", None), "is_nested", False):
+            save_run(cfg, agent.journal, best_node=agent.best_node)
+        else:
+            save_run(cfg, agent.journal)
         agent.current_step = len(agent.journal) - 1
         return agent.current_step
 
@@ -262,15 +396,24 @@ def run_initial_drafts(agent, cfg, count, draft_workers, executor, exec_callback
     remaining_llm_drafts = count
 
     init_cfg = getattr(cfg, "init_solution", None)
-    init_path = getattr(init_cfg, "path", "") if (init_cfg and getattr(init_cfg, "use", False)) else ""
-    if init_path and Path(init_path).is_file() and remaining_llm_drafts > 0:
-        seed_node = draft_agent.run(agent, init_solution_path=init_path)
+    if getattr(init_cfg, "use", False) and remaining_llm_drafts > 0:
+        init_path = getattr(init_cfg, "path", "")
+        if not init_path or not Path(init_path).is_file():
+            raise RuntimeError(f"Configured seed baseline file is missing: {init_path!r}")
+        seed_node = draft_agent.run(agent, init_solution_path=init_path, node_id=getattr(init_cfg, "node_id", None))
         seed_node.pending_execution = True
         seed_node.lock = True
         plans.append(_seed_plan(init_path))
-        executions.add(executor.submit(agent.execute_deferred_node, seed_node, exec_callback))
+        seed_run = executor.submit(agent.execute_deferred_node, seed_node, exec_callback)
+        executions.add(seed_run)
         logger.info("Seed baseline draft submitted for execution: node %s (%s)", seed_node.id, init_path)
         remaining_llm_drafts -= 1
+        try:
+            seed_result = seed_run.result()
+        except Exception as exc:
+            raise RuntimeError(f"Seed {seed_node.id} failed before baseline registration") from exc
+        if seed_result.is_buggy or agent.baseline_metrics is None:
+            raise RuntimeError(f"Seed {seed_node.id} did not produce a valid baseline")
 
     def plan_next(index: int):
         """Plan draft `index` (seeing every plan so far, for diversity), or None once all are planned."""

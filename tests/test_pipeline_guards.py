@@ -4,6 +4,7 @@ and seed-agnostic draft charters. No LLM CLI is ever invoked."""
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 import time
@@ -44,19 +45,94 @@ def test_interpreter_skips_subprocess_for_uncompilable_code():
     assert res.exc_type == "SyntaxError"
 
 
+def test_hpo_runner_inherits_a_free_search_cpu_slice(tmp_path):
+    from hpo.solution_run import Runner
+
+    available = os.sched_getaffinity(0)
+    if len(available) < 2:
+        pytest.skip("requires two available CPU cores")
+    cfg = SimpleNamespace(cpu_number=2, agent=SimpleNamespace(search=SimpleNamespace(parallel_search_num=2)))
+    interpreter = Interpreter(tmp_path, cfg=cfg)
+    search_slot = interpreter._claim_slot()
+    try:
+        with interpreter.probe_slot() as probe_slot:
+            assert search_slot == 0 and probe_slot == 1
+            assert Runner(slots=1)._cores(0) == interpreter._slot_cores(probe_slot, available)
+            assert Runner(slots=1)._cores(0).isdisjoint(interpreter._slot_cores(search_slot, available))
+    finally:
+        interpreter._release_slot(search_slot)
+    assert os.sched_getaffinity(0) == available and interpreter.current_parallel_run == 0
+
+
 def test_review_skipped_for_broken_code_and_broken_patch_rejected(monkeypatch):
     from engine import agent_search
 
-    fake_agent = SimpleNamespace()
+    fake_agent = agent_search.AgentSearch.__new__(agent_search.AgentSearch)
+    fake_agent.cfg = SimpleNamespace(pipeline=SimpleNamespace(require_hpo_contract=True))
     broken = SearchNode(plan="p", code="def f(:\n", stage="improve")
     monkeypatch.setattr(agent_search.code_review_agent, "run", _no_llm)
     agent_search.AgentSearch._review_candidate(fake_agent, broken)
     assert broken.code == "def f(:\n"
 
-    ok = SearchNode(plan="p", code="x = 1\n", stage="improve")
+    code = (ROOT / "harf_task" / "seed_harf_fair_baseline.py").read_text()
+    ok = SearchNode(plan="p", code=code, stage="improve")
     monkeypatch.setattr(agent_search.code_review_agent, "run", lambda agent, node: "x = (\n")
     agent_search.AgentSearch._review_candidate(fake_agent, ok)
-    assert ok.code == "x = 1\n"
+    assert ok.code == code and ok.review_rejection == "x = (\n"
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ("import subprocess\n", "subprocess"),
+    ("open('../private.csv')\n", "path"),
+    ("# leftover >>>>>>>branch\n", "Diff/patch residue"),
+    ("# leftover <<<<<<<branch\n", "Diff/patch residue"),
+    ("x = 1\n" * 550, "Anti-bloat limit"),
+])
+def test_static_policy_rejects_before_review_and_execution(monkeypatch, change, message):
+    from engine import agent_search
+
+    agent = agent_search.AgentSearch.__new__(agent_search.AgentSearch)
+    agent.cfg = SimpleNamespace(pipeline=SimpleNamespace(require_hpo_contract=True))
+    code = (ROOT / "harf_task" / "seed_harf_fair_baseline.py").read_text()
+    node = SearchNode(code=code + "\n" + change, stage="improve")
+    monkeypatch.setattr(agent_search.code_review_agent, "run", _no_llm)
+    agent._review_candidate(node)
+    assert node.review_rejection.startswith("Static architecture/policy violation:\n")
+    assert message.lower() in node.review_rejection.lower()
+
+    def parse(agent, node, exec_result):
+        assert exec_result.exc_type == "ReviewRejected"
+        assert message.lower() in exec_result.exc_info["msg"].lower()
+        raise StopIteration
+
+    monkeypatch.setattr(agent_search.result_parse_agent, "run", parse)
+    node.review_rejection = None  # a deferred node from a journal written before the static gate
+    with pytest.raises(StopIteration):
+        agent._execute_and_register(node, None, _no_llm)
+
+
+def test_fair_code_review_fails_closed_on_non_provider_error(monkeypatch):
+    from agents import code_review_agent
+
+    agent = SimpleNamespace(task_desc="test", cfg=SimpleNamespace(pipeline=SimpleNamespace(fair_val52_only=True)))
+    monkeypatch.setattr(code_review_agent, "query", _no_llm)
+    assert "valid review verdict is required" in code_review_agent.run(agent, SearchNode(code="", stage="draft"))
+
+
+@pytest.mark.parametrize("count", [1, 2])
+@pytest.mark.parametrize(("is_buggy", "baseline"), [(True, {"mae": 1}), (False, None)])
+def test_invalid_seed_stops_both_startup_paths(tmp_path, monkeypatch, count, is_buggy, baseline):
+    import run
+
+    seed = tmp_path / "seed.py"
+    seed.write_text("pass\n")
+    node = SearchNode(id="seed", code="pass\n", stage="draft", is_buggy=is_buggy)
+    agent = SimpleNamespace(baseline_metrics=baseline, execute_deferred_node=lambda *args: node)
+    cfg = SimpleNamespace(init_solution=SimpleNamespace(use=True, path=str(seed)))
+    monkeypatch.setattr(run.draft_agent, "run", lambda *args, **kwargs: node)
+    with ThreadPoolExecutor(1) as executor, pytest.raises(RuntimeError, match="Seed seed did not produce"):
+        run.run_initial_drafts(agent, cfg, count, SimpleNamespace(submit=_no_llm), executor, _no_llm, set(),
+                              logging.getLogger(__name__))
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the 100-step HARF MLEvolve search inside a persistent tmux session.
+# Run the fair HARF pipeline (run_harf_evolve.sh) inside a persistent tmux session.
 # Usage:
 #   bash run_harf_tmux.sh [SESSION_NAME] [--smoke]
 set -euo pipefail
@@ -19,7 +19,7 @@ if tmux has-session -t "${SESSION_NAME}" 2>/dev/null; then
   exit 1
 fi
 
-CMD="cd '${ROOT}' && STEPS='${STEPS:-}' PARALLEL='${PARALLEL:-}' INITIAL_DRAFTS='${INITIAL_DRAFTS:-}' EXP_NAME='${EXP_NAME:-}' INIT_SOLUTION='${INIT_SOLUTION:-}' RESUME_FROM='${RESUME_FROM:-}' bash '${ROOT}/run_harf_evolve.sh' ${EXTRA_ARG} 2>&1 | tee -a '${LOG_FILE}'; echo '=== MLEvolve exited (rc='\$?') ===' | tee -a '${LOG_FILE}'; exec bash"
+CMD="cd '${ROOT}' && STEPS='${STEPS:-}' PARALLEL='${PARALLEL:-}' INITIAL_DRAFTS='${INITIAL_DRAFTS:-}' EXP_NAME='${EXP_NAME:-}' INIT_SOLUTION='${INIT_SOLUTION:-}' RESUME_FROM='${RESUME_FROM:-}' RESUME_RUN='${RESUME_RUN:-}' LLM_MODE='${LLM_MODE:-}' bash '${ROOT}/run_harf_evolve.sh' ${EXTRA_ARG} 2>&1 | tee -a '${LOG_FILE}'; echo '=== MLEvolve exited (rc='\$?') ===' | tee -a '${LOG_FILE}'; exec bash"
 
 tmux new-session -d -s "${SESSION_NAME}" "${CMD}"
 echo "Launched tmux session: ${SESSION_NAME}"
